@@ -4,21 +4,27 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+
 	"net/http"
 	"time"
 
-	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/identity"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/operator"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/sounding"
+
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
+	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/identity"
 )
 
-// OperatorHeader is the transport for an operator transmission on the node-side
-// seam: the base64 of a JSON-encoded operatorTransmissionWire in the
-// X-SohoCloud-Operator request header. Ed25519 signatures are 64 bytes so a
-// compact form fits a header; a JSON body form is the documented fallback for
-// the ML-DSA swap (much larger signatures). The design (§6) permits either; this
-// build uses the header form for the node-side handlers.
+// OperatorHeader carries the base64 JSON transmission. ML-DSA uses detached
+// signature headers so each field fits within common proxy limits and no
+// request body is needed for authentication on GET routes.
 const OperatorHeader = "X-SohoCloud-Operator"
+
+const (
+	operatorSignature0Header = "X-SohoCloud-Operator-Signature-0"
+	operatorSignature1Header = "X-SohoCloud-Operator-Signature-1"
+)
 
 // SwapRequiredHeader is set on a successful response when one of the two signing
 // keys has reached its expiration threshold, signalling the operator to rotate.
@@ -86,14 +92,13 @@ type operatorVerifier interface {
 //     X-Operator-Swap-Required on threshold crossing.
 func OperatorAuth(repo operatorVerifier, coordinatorID string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw := r.Header.Get(OperatorHeader)
-		if raw == "" {
+		if !hasOperatorHeaders(r.Header) {
 			// REQUIRED, not additive: absence is a hard reject.
 			writeError(w, http.StatusUnauthorized, "operator transmission required")
 			return
 		}
 
-		tx, err := decodeOperatorHeader(raw)
+		tx, err := decodeOperatorHeaders(r.Header)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "malformed operator transmission")
 			return
@@ -170,6 +175,50 @@ func OperatorFromContext(ctx context.Context) (VerifiedOperator, bool) {
 	return v, ok
 }
 
+func hasOperatorHeaders(header http.Header) bool {
+	return len(header.Values(OperatorHeader)) != 0 ||
+		len(header.Values(operatorSignature0Header)) != 0 ||
+		len(header.Values(operatorSignature1Header)) != 0
+}
+
+func decodeOperatorHeaders(header http.Header) (operator.OperatorTransmission, error) {
+	reject := errors.New("invalid operator signature headers")
+	metadata := header.Values(OperatorHeader)
+	if len(metadata) != 1 {
+		return operator.OperatorTransmission{}, reject
+	}
+	tx, err := decodeOperatorHeader(metadata[0])
+	if err != nil {
+		return operator.OperatorTransmission{}, err
+	}
+	detached := [2][]string{header.Values(operatorSignature0Header), header.Values(operatorSignature1Header)}
+	if tx.Algo != signature.MLDSA65 {
+		if len(detached[0])+len(detached[1]) != 0 {
+			return operator.OperatorTransmission{}, reject
+		}
+		return tx, nil
+	}
+	if len(metadata[0]) > 4096 || len(tx.Sig0)+len(tx.Sig1) != 0 {
+		return operator.OperatorTransmission{}, reject
+	}
+	signatureSize := signature.Size(signature.MLDSA65)
+	for i, values := range detached {
+		if len(values) != 1 || len(values[0]) != base64.StdEncoding.EncodedLen(signatureSize) {
+			return operator.OperatorTransmission{}, reject
+		}
+		decoded, err := base64.StdEncoding.Strict().DecodeString(values[0])
+		if err != nil || len(decoded) != signatureSize {
+			return operator.OperatorTransmission{}, reject
+		}
+		if i == 0 {
+			tx.Sig0 = decoded
+		} else {
+			tx.Sig1 = decoded
+		}
+	}
+	return tx, nil
+}
+
 // decodeOperatorHeader base64-decodes and JSON-parses the OperatorHeader into a
 // protocol OperatorTransmission. It decodes the byte fields (nonce, sigs) but
 // performs NO cryptographic checks — those are the protocol Verify's job.
@@ -227,6 +276,18 @@ func EncodeOperatorHeader(tx operator.OperatorTransmission) string {
 	return base64.StdEncoding.EncodeToString(jsonBytes)
 }
 
+// EncodeOperatorHeaders writes the credential for the transmission's suite.
+func EncodeOperatorHeaders(header http.Header, tx operator.OperatorTransmission) {
+	header.Del(operatorSignature0Header)
+	header.Del(operatorSignature1Header)
+	if tx.Algo == signature.MLDSA65 {
+		header.Set(operatorSignature0Header, base64.StdEncoding.EncodeToString(tx.Sig0))
+		header.Set(operatorSignature1Header, base64.StdEncoding.EncodeToString(tx.Sig1))
+		tx.Sig0, tx.Sig1 = nil, nil
+	}
+	header.Set(OperatorHeader, EncodeOperatorHeader(tx))
+}
+
 // OperatorOrSPIFFE gates a route by EITHER a valid operator transmission OR a
 // SPIFFE SVID, selected solely by the presence of the OperatorHeader:
 //
@@ -246,7 +307,7 @@ func EncodeOperatorHeader(tx operator.OperatorTransmission) string {
 func OperatorOrSPIFFE(repo operatorVerifier, coordinatorID string, spiffeGated, operatorNext http.Handler) http.Handler {
 	operatorPath := OperatorAuth(repo, coordinatorID, operatorNext)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(OperatorHeader) != "" {
+		if hasOperatorHeaders(r.Header) {
 			operatorPath.ServeHTTP(w, r)
 			return
 		}

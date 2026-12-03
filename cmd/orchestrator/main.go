@@ -90,7 +90,16 @@ func main() {
 	if coordinatorID == "" {
 		coordinatorID = "soholink"
 	}
-	coordKey := mustEd25519Key("COORDINATOR_SIGNING_KEY")
+	pqKey, err := identity.CoordinatorMLDSA65Key()
+	if err != nil {
+		log.Fatal(err)
+	}
+	var coordKey ed25519.PrivateKey
+	if pqKey == nil {
+		coordKey = mustEd25519Key("COORDINATOR_SIGNING_KEY")
+	} else if os.Getenv("COORDINATOR_SIGNING_KEY") != "" {
+		log.Fatal("configure exactly one coordinator signing key")
+	}
 
 	allowlistPath := os.Getenv("ALLOWLIST_PATH")
 	if allowlistPath == "" {
@@ -153,7 +162,15 @@ func main() {
 	// the same store/orchestrator logic as the bespoke routes; the handler
 	// carries its own SPIFFE middleware and mirrors degraded mode.
 	repo := operator.NewRepository(db.Pool)
-	adapter := protocoladapter.New(db, registry, repo, coordinatorID, coordKey, tokenSecret)
+	var adapter *protocoladapter.Adapter
+	if pqKey != nil {
+		adapter, err = protocoladapter.NewMLDSA65(db, registry, repo, coordinatorID, pqKey, tokenSecret)
+		if err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		adapter = protocoladapter.New(db, registry, repo, coordinatorID, coordKey, tokenSecret)
+	}
 	// /v0 accepts EITHER an operator transmission (Cloudy-as-operator relays its
 	// members' nodes) OR a direct node's SPIFFE SVID — selected by the operator
 	// header. The selector lives in the api package; injected here so

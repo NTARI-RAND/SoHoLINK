@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	protoop "github.com/NTARI-RAND/sohocloud-protocol/operator"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/api"
@@ -96,6 +98,14 @@ func (o *testOperator) pubsB64() []string {
 // auto-activate. Then confirms GetActiveKeyMap returns the 7 keys (the operator
 // can now authenticate).
 func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
+	for _, algorithm := range []string{"ed25519", "ml-dsa-65"} {
+		t.Run(algorithm, func(t *testing.T) {
+			testOnboardingEndToEnd(t, algorithm)
+		})
+	}
+}
+
+func testOnboardingEndToEnd(t *testing.T, algorithm string) {
 	db := connectTestDB(t)
 	repo := operator.NewRepository(db.Pool)
 	log := notify.NewLogNotifier()
@@ -108,6 +118,17 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 	ctx := context.Background()
 	op := newTestOperator(t, "cloudy")
 	session := "sess-abc-123"
+	var pqKeys []*mldsa.PrivateKey
+	if algorithm == "ml-dsa-65" {
+		for i := range op.pubs {
+			key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+			if err != nil {
+				t.Fatal(err)
+			}
+			pqKeys = append(pqKeys, key)
+			op.pubs[i] = key.PublicKey().Bytes()
+		}
+	}
 
 	// T1: apply.
 	do(t, ts, "POST", "/operators/apply", map[string]any{
@@ -116,7 +137,7 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 
 	// T1b: register 7 keys.
 	do(t, ts, "POST", "/operators/"+op.id+"/keys", map[string]any{
-		"algo": "ed25519", "public_keys": op.pubsB64(),
+		"algo": algorithm, "public_keys": op.pubsB64(),
 	}, http.StatusOK)
 
 	// T2: email 2FA start -> code delivered via LogNotifier to the REGISTERED
@@ -160,7 +181,13 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 	crA := protoop.ConformanceResponse{
 		OperatorID: op.id, Challenge: canonA, Algo: chA.Algo,
 	}
-	crA.Sign(op.privs[chA.Idx0], op.privs[chA.Idx1], chA.Idx0, chA.Idx1)
+	if pqKeys != nil {
+		if err := crA.SignMLDSA65(pqKeys[chA.Idx0], pqKeys[chA.Idx1], chA.Idx0, chA.Idx1); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		crA.Sign(op.privs[chA.Idx0], op.privs[chA.Idx1], chA.Idx0, chA.Idx1)
+	}
 	respA := operator.ResponseA{
 		ChallengeID: chA.ChallengeID, CanonicalBytes: canonA,
 		Idx0: chA.Idx0, Idx1: chA.Idx1, Sig0: crA.Sig0, Sig1: crA.Sig1,
@@ -172,7 +199,13 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 		OperatorID: op.id, TsUnixNano: chB.TsUnixNano, Nonce: chB.Nonce,
 		Seq: chB.Seq, Algo: chB.Algo,
 	}
-	txB.Sign(op.privs[2], op.privs[5], 2, 5)
+	if pqKeys != nil {
+		if err := txB.SignMLDSA65(pqKeys[2], pqKeys[5], 2, 5); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		txB.Sign(op.privs[2], op.privs[5], 2, 5)
+	}
 	respB := operator.ResponseB{
 		ChallengeID: chB.ChallengeID, Idx0: 2, Idx1: 5, Sig0: txB.Sig0, Sig1: txB.Sig1,
 	}
@@ -208,6 +241,46 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 	if len(km) != operator.KeyIndexCount {
 		t.Fatalf("active key map has %d keys, want %d", len(km), operator.KeyIndexCount)
 	}
+	for index, key := range km {
+		if key.Algo != algorithm || !bytes.Equal(key.PublicKey, op.pubs[index]) {
+			t.Fatalf("wrong key at index %d for %s", index, algorithm)
+		}
+	}
+	// Run the actual HTTP middleware and persistent nonce checks after activation.
+	protected := httptest.NewServer(api.OperatorAuth(repo, "soholink", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	defer protected.Close()
+	tx := protoop.OperatorTransmission{
+		OperatorID: op.id, TsUnixNano: time.Now().UnixNano(),
+		Nonce: make([]byte, protoop.MinNonceLen), Seq: 1,
+	}
+	if _, err := rand.Read(tx.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	if pqKeys != nil {
+		if err := tx.SignMLDSA65(pqKeys[0], pqKeys[1], 0, 1); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		tx.Sign(op.privs[0], op.privs[1], 0, 1)
+	}
+	for _, want := range []int{http.StatusNoContent, http.StatusUnauthorized} {
+		req, err := http.NewRequest(http.MethodGet, protected.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api.EncodeOperatorHeaders(req.Header, tx)
+		resp, err := protected.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("protected request status = %d, want %d", resp.StatusCode, want)
+		}
+	}
+
 }
 
 // TestOnboarding_SuiteA_WrongBytesFails confirms Suite A grading rejects an
@@ -380,4 +453,36 @@ func extractCode(t *testing.T, body string) string {
 		t.Fatalf("extracted code %q not 6 digits", code)
 	}
 	return code
+}
+
+func TestOnboardingRegistersMLDSA65Keyset(t *testing.T) {
+	db := connectTestDB(t)
+	repo := operator.NewRepository(db.Pool)
+	server := api.NewOnboardingServer(repo, notify.NewLogNotifier(), nil)
+	mux := http.NewServeMux()
+	server.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	do(t, ts, "POST", "/operators/apply", map[string]any{
+		"slug": "pq-platform", "name": "PQ Platform", "email": "pq@example.test",
+	}, http.StatusCreated)
+	keys := make([]string, operator.KeyIndexCount)
+	for i := range keys {
+		key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = base64.StdEncoding.EncodeToString(key.PublicKey().Bytes())
+	}
+	do(t, ts, "POST", "/operators/pq-platform/keys", map[string]any{
+		"algo": "ml-dsa-65", "public_keys": keys,
+	}, http.StatusOK)
+	var count int
+	if err := db.Pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM operator_keys WHERE operator_id = 'pq-platform' AND algo = 'ml-dsa-65' AND octet_length(public_key) = 1952").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != operator.KeyIndexCount {
+		t.Fatalf("stored %d ML-DSA-65 keys, want %d", count, operator.KeyIndexCount)
+	}
 }

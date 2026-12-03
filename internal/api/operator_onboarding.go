@@ -5,12 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+
 	"net/http"
 	"regexp"
 	"strings"
 
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/notify"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/operator"
+
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
 )
 
 // operatorSlugPattern constrains the operator slug (id) to a known-safe charset
@@ -179,12 +182,12 @@ func (s *OnboardingServer) handleApply(w http.ResponseWriter, r *http.Request) {
 }
 
 // -----------------------------------------------------------------------------
-// T1b — register exactly 7 raw-32B public keys (base64).
+// T1b — register exactly seven raw public keys (base64).
 // -----------------------------------------------------------------------------
 
 type registerKeysRequest struct {
-	Algo       string   `json:"algo"`        // "ed25519" (v0)
-	PublicKeys []string `json:"public_keys"` // exactly 7, base64 std of raw 32-byte keys, index order
+	Algo       string   `json:"algo"`        // signature algorithm
+	PublicKeys []string `json:"public_keys"` // exactly 7, base64 std of raw keys, index order
 }
 
 // handleRegisterKeys registers the operator's 7 public keys. Registering (or
@@ -200,8 +203,8 @@ func (s *OnboardingServer) handleRegisterKeys(w http.ResponseWriter, r *http.Req
 	if algo == "" {
 		algo = operator.AlgoEd25519
 	}
-	if algo != operator.AlgoEd25519 {
-		writeError(w, http.StatusBadRequest, "unsupported algo (v0 permits ed25519 only)")
+	if signature.PublicKeySize(algo) == 0 {
+		writeError(w, http.StatusBadRequest, "unsupported operator key algorithm")
 		return
 	}
 	if len(req.PublicKeys) != operator.KeyIndexCount {
@@ -215,8 +218,8 @@ func (s *OnboardingServer) handleRegisterKeys(w http.ResponseWriter, r *http.Req
 			writeError(w, http.StatusBadRequest, "public key is not valid base64")
 			return
 		}
-		if len(raw) != 32 {
-			writeError(w, http.StatusBadRequest, "each ed25519 public key must be raw 32 bytes")
+		if !signature.ValidPublicKey(algo, raw) {
+			writeError(w, http.StatusBadRequest, "each public key must match the specified algorithm")
 			return
 		}
 		pubs[i] = raw
