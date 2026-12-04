@@ -28,21 +28,25 @@ type fakeVerifier struct {
 	lastCoordinator string
 }
 
-func (f *fakeVerifier) GetActiveKeyMap(_ context.Context, _ string) (map[int]operator.KeyRecord, error) {
+func (f *fakeVerifier) AuthenticateTransmission(_ context.Context, coordinatorID string, tx operator.OperatorTransmission, _ time.Time) (bool, error) {
 	f.getKeyMapCalls++
-	return f.km, f.kmErr
-}
-
-func (f *fakeVerifier) CheckAndAdvance(_ context.Context, _, coordinatorID string, _ uint64, _ []byte, scope string, _ time.Time) error {
+	if f.kmErr != nil {
+		return false, f.kmErr
+	}
+	if err := tx.Verify(f.km); err != nil {
+		return false, err
+	}
 	f.checkAdvCalls++
-	f.lastScope = scope
+	f.lastScope = "production"
 	f.lastCoordinator = coordinatorID
-	return f.replayErr
-}
-
-func (f *fakeVerifier) RecordUsageAndExpire(_ context.Context, _ string, _, _ int) (bool, error) {
+	if f.replayErr != nil {
+		return false, operator.ErrOperatorReplayCheck
+	}
 	f.recordUsecalls++
-	return f.usageSwap, f.usageErr
+	if f.usageErr != nil {
+		return false, operator.ErrOperatorUsage
+	}
+	return f.usageSwap, nil
 }
 
 // testKeyset returns 7 fresh Ed25519 keypairs and the corresponding protocol

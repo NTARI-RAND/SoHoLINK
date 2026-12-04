@@ -74,4 +74,4 @@ require (
 	gotest.tools/v3 v3.5.2 // indirect
 )
 
-replace github.com/NTARI-RAND/sohocloud-protocol => github.com/nirmalhk7/sohocloud-protocol v0.3.1-0.20261203234651-99629f97b3c5
+replace github.com/NTARI-RAND/sohocloud-protocol => github.com/nirmalhk7/sohocloud-protocol v0.3.1-0.20261204001046-4f833461bf2c

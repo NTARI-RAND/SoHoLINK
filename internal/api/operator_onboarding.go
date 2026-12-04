@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	protoop "github.com/NTARI-RAND/sohocloud-protocol/operator"
 
 	"net/http"
 	"regexp"
@@ -95,6 +97,7 @@ func (s *OnboardingServer) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /operators/{id}/keys", s.handleRegisterKeys)
 	mux.HandleFunc("POST /operators/{id}/verify/start", s.handleVerifyStart)
 	mux.HandleFunc("POST /operators/{id}/verify/check", s.handleVerifyCheck)
+	mux.HandleFunc("POST /operators/{id}/keyset-upgrade", s.handleKeysetUpgrade)
 	mux.HandleFunc("POST /operators/{id}/conformance/start", s.handleConformanceStart)
 	mux.HandleFunc("POST /operators/{id}/conformance/{run}/submit", s.handleConformanceSubmit)
 
@@ -354,6 +357,37 @@ type conformanceStartResponse struct {
 	ChallengesB []operator.ChallengeB `json:"challenges_b"`
 }
 
+func (s *OnboardingServer) handleKeysetUpgrade(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.repo.(interface {
+		StartKeysetUpgrade(context.Context, string, protoop.OperatorTransmission, [][]byte, []int) (string, []operator.ChallengeA, []operator.ChallengeB, error)
+	})
+	if !ok || s.coordinatorID == "" {
+		writeError(w, http.StatusServiceUnavailable, "operator keyset upgrades are unavailable")
+		return
+	}
+	var req struct {
+		Authorization protoop.OperatorTransmission `json:"authorization"`
+		PublicKeys    [][]byte                     `json:"public_keys"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	if req.Authorization.OperatorID != r.PathValue("id") {
+		writeError(w, http.StatusConflict, "upgrade authorization does not match the operator")
+		return
+	}
+	id, suiteA, suiteB, err := repo.StartKeysetUpgrade(r.Context(), s.coordinatorID, req.Authorization, req.PublicKeys, s.thresholds)
+	if errors.Is(err, operator.ErrKeysetUpgradeRejected) || errors.Is(err, operator.ErrReplay) {
+		writeError(w, http.StatusConflict, "upgrade authorization rejected")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not start keyset conformance")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"run_id": id, "challenges_a": suiteA, "challenges_b": suiteB})
+}
+
 // handleConformanceStart creates a run and returns the Suite A + Suite B
 // challenges (fresh CSPRNG-nonced, SoHoLINK-computed oracles). Suite C needs no
 // operator round-trip (graded server-side on submit).
@@ -432,6 +466,10 @@ func (s *OnboardingServer) handleConformanceSubmit(w http.ResponseWriter, r *htt
 	results = append(results, resC)
 
 	passed, err := s.repo.FinalizeRun(r.Context(), operatorID, runID)
+	if errors.Is(err, operator.ErrKeysetUpgradeStale) || errors.Is(err, operator.ErrKeysetUpgradeRejected) {
+		writeError(w, http.StatusConflict, "the outgoing operator keyset is no longer active")
+		return
+	}
 	if err != nil && !errors.Is(err, operator.ErrConformanceNotReady) {
 		writeError(w, http.StatusInternalServerError, "could not finalize run")
 		return

@@ -18,10 +18,24 @@ proxy path. Detached headers also work on GET routes without a body.
 
 The existing SPIFFE and operator-bound node enrollment APIs accept algorithm
 `ml-dsa-65`. First-write-wins still applies. Reusing an existing identity
-requires an authorized key migration. An already active operator cannot
-change algorithms one key at a time. Its seven keys must move together.
-Stop live authentication with its legacy set before doing a coordinated
-transition. Retain the authenticated historical trust records.
+requires an authorized key migration. An already active operator upgrades all
+seven keys together. To start, call `POST /operators/{id}/keyset-upgrade`
+with a JSON object containing `authorization` (an operator transmission
+with the two Ed25519 signatures) and `public_keys` (seven base64-encoded
+ML-DSA-65 public keys in index order). Sign the protocol's
+`KeysetUpgradeBytes` payload for the intended coordinator. Use the existing
+live sequence window and a fresh timestamp and nonce. The authorization's
+fields are `OperatorID`, `TsUnixNano`, `Nonce`, `Seq`, `Algo`,
+`Idx0`, `Idx1`, `Sig0`, and `Sig1`. Byte fields are base64.
+
+The response contains a fresh run ID and Suite A and B challenges. Answer
+those challenges with the staged ML-DSA-65 keys through
+`POST /operators/{id}/conformance/{run}/submit`. SoHoLINK runs Suite C and
+switches live authentication only if all suites pass and the outgoing
+keyset still matches the authorization. Until then, the existing keyset
+stays live. A change to that keyset during conformance requires a new
+authorization and run. After the swap, continue the same live sequence;
+the operator ID, replay history, and old key records are preserved.
 
 ## Coordinator signing
 

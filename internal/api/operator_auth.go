@@ -66,12 +66,9 @@ type VerifiedOperator struct {
 	Idx0, Idx1 int
 }
 
-// operatorVerifier is the subset of *operator.Repository the middleware needs.
-// Defined as an interface so tests can substitute a fake without a database.
+// operatorVerifier authenticates against one live keyset under the replay lock.
 type operatorVerifier interface {
-	GetActiveKeyMap(ctx context.Context, operatorID string) (map[int]operator.KeyRecord, error)
-	CheckAndAdvance(ctx context.Context, operatorID, coordinatorID string, seq uint64, nonce []byte, scope string, nonceExpiry time.Time) error
-	RecordUsageAndExpire(ctx context.Context, operatorID string, idx0, idx1 int) (bool, error)
+	AuthenticateTransmission(context.Context, string, operator.OperatorTransmission, time.Time) (bool, error)
 }
 
 // OperatorAuth wraps a node-side handler so it REQUIRES a valid 2-of-7 operator
@@ -80,16 +77,8 @@ type operatorVerifier interface {
 // 401, never a fall-through to a weaker authenticator. An attacker therefore
 // cannot strip the header to downgrade the route.
 //
-// coordinatorID identifies this coordinator for the per-(operator,coordinator)
-// anti-replay window. The verify order mirrors design §6:
-//
-//  1. header present and decodable,
-//     2-7. pure protocol Verify against GetActiveKeyMap (nonce length, algo,
-//     distinct indices, index range, key presence, algo-pin, sig validity),
-//     where a nil keymap (non-active operator) fails closed,
-//  8. anti-replay CAS (CheckAndAdvance) in one fail-closed transaction,
-//  9. RecordUsageAndExpire (downstream of CAS => exactly-once), setting
-//     X-Operator-Swap-Required on threshold crossing.
+// coordinatorID scopes durable replay state. Authentication checks the live
+// keyset, advances replay state, and records usage in one repository transaction.
 func OperatorAuth(repo operatorVerifier, coordinatorID string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !hasOperatorHeaders(r.Header) {
@@ -108,44 +97,24 @@ func OperatorAuth(repo operatorVerifier, coordinatorID string, next http.Handler
 		// before the DB/verify work so a stale transmission is cheap to reject.
 		nowNano := time.Now().UnixNano()
 		windowNano := int64(operatorTimestampWindow)
-		if delta := nowNano - tx.TsUnixNano; delta > windowNano || delta < -windowNano {
+		if tx.TsUnixNano < nowNano-windowNano || tx.TsUnixNano > nowNano+windowNano {
 			writeError(w, http.StatusUnauthorized, "operator transmission timestamp outside freshness window")
 			return
 		}
 
-		// Steps 5-7: obtain keys via the single chokepoint and run pure Verify.
-		// A nil keymap (pending/verified-but-not-active/revoked operator, or a
-		// mixed-algo active set) means "authenticate nothing" — Verify against a
-		// nil map fails closed (no key at any index). A DB error is also
-		// fail-closed.
-		km, err := repo.GetActiveKeyMap(r.Context(), tx.OperatorID)
+		swapRequired, err := repo.AuthenticateTransmission(r.Context(), coordinatorID, tx, time.Now().Add(operatorNonceRetention))
 		if err != nil {
-			writeError(w, http.StatusUnauthorized, "operator not authenticated")
-			return
-		}
-		if err := tx.Verify(km); err != nil {
-			writeError(w, http.StatusUnauthorized, "operator transmission verification failed")
+			switch {
+			case errors.Is(err, operator.ErrOperatorUsage):
+				writeError(w, http.StatusInternalServerError, "operator usage accounting failed")
+			case errors.Is(err, operator.ErrOperatorReplayCheck):
+				writeError(w, http.StatusUnauthorized, "operator transmission replay rejected")
+			default:
+				writeError(w, http.StatusUnauthorized, "operator not authenticated")
+			}
 			return
 		}
 
-		// Step 8: anti-replay CAS in one fail-closed transaction. Any error
-		// (replay or DB failure) rejects — never fail open.
-		nonceExpiry := time.Now().Add(operatorNonceRetention)
-		if err := repo.CheckAndAdvance(r.Context(), tx.OperatorID, coordinatorID, tx.Seq, tx.Nonce, "production", nonceExpiry); err != nil {
-			writeError(w, http.StatusUnauthorized, "operator transmission replay rejected")
-			return
-		}
-
-		// Step 9: usage accounting + lazy expiry, downstream of the CAS so a
-		// replayed transmission (already rejected) never double-counts. A
-		// failure here does not undo the accepted transmission; log-and-proceed
-		// would leave usage under-counted, so treat a failure as fail-closed to
-		// keep expiry accounting sound.
-		swapRequired, err := repo.RecordUsageAndExpire(r.Context(), tx.OperatorID, tx.Idx0, tx.Idx1)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "operator usage accounting failed")
-			return
-		}
 		if swapRequired {
 			w.Header().Set(SwapRequiredHeader, "true")
 		}
