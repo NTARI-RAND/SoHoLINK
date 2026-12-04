@@ -91,19 +91,13 @@ func TestAdapter_Bind_OperatorPath(t *testing.T) {
 
 // e2eVerifier stands in for operator.Repository: it holds each operator's 7
 // active keys and accepts every non-replayed transmission. Signature checks
-// are the real protocol Verify, run by api.OperatorAuth.
+// use the real protocol Verify.
 type e2eVerifier struct {
 	keys map[string]map[int]operator.KeyRecord
 }
 
-func (v e2eVerifier) GetActiveKeyMap(_ context.Context, id string) (map[int]operator.KeyRecord, error) {
-	return v.keys[id], nil
-}
-func (v e2eVerifier) CheckAndAdvance(context.Context, string, string, uint64, []byte, string, time.Time) error {
-	return nil
-}
-func (v e2eVerifier) RecordUsageAndExpire(context.Context, string, int, int) (bool, error) {
-	return false, nil
+func (v e2eVerifier) AuthenticateTransmission(_ context.Context, _ string, tx operator.OperatorTransmission, _ time.Time) (bool, error) {
+	return false, tx.Verify(v.keys[tx.OperatorID])
 }
 
 func operatorKeyset(t *testing.T) ([]ed25519.PrivateKey, map[int]operator.KeyRecord) {

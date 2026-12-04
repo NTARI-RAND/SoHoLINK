@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -30,9 +31,15 @@ var (
 // the same node with a different key returns ErrNodeKeyConflict. Neither
 // changes anything.
 func RegisterOperatorNode(ctx context.Context, db *DB, operatorID, nodeID string, pub ed25519.PublicKey) (created bool, err error) {
-	if len(pub) != ed25519.PublicKeySize {
-		return false, fmt.Errorf("register operator node %s: public key must be %d bytes", nodeID, ed25519.PublicKeySize)
+	return RegisterOperatorNodeWithKey(ctx, db, operatorID, nodeID, signature.Ed25519, pub)
+}
+
+// RegisterOperatorNodeWithKey enrolls a node with its pinned protocol key suite.
+func RegisterOperatorNodeWithKey(ctx context.Context, db *DB, operatorID, nodeID, algorithm string, pub []byte) (created bool, err error) {
+	if !signature.ValidPublicKey(algorithm, pub) {
+		return false, fmt.Errorf("register operator node %s: invalid %q public key", nodeID, algorithm)
 	}
+
 	tx, err := db.Pool.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("register operator node %s: begin: %w", nodeID, err)
@@ -63,21 +70,22 @@ func RegisterOperatorNode(ctx context.Context, db *DB, operatorID, nodeID string
 
 	tag, err = tx.Exec(ctx,
 		`INSERT INTO node_protocol_keys (node_id, public_key, algo)
-		 VALUES ($1, $2, 'ed25519')
+		 VALUES ($1, $2, $3)
 		 ON CONFLICT (node_id) DO NOTHING`,
-		nodeID, []byte(pub),
+		nodeID, pub, algorithm,
 	)
 	if err != nil {
 		return false, fmt.Errorf("register operator node %s: enroll key: %w", nodeID, err)
 	}
 	if tag.RowsAffected() == 0 {
 		var existing []byte
+		var existingAlgorithm string
 		if err := tx.QueryRow(ctx,
-			`SELECT public_key FROM node_protocol_keys WHERE node_id = $1`, nodeID,
-		).Scan(&existing); err != nil {
+			`SELECT public_key, algo FROM node_protocol_keys WHERE node_id = $1`, nodeID,
+		).Scan(&existing, &existingAlgorithm); err != nil {
 			return false, fmt.Errorf("register operator node %s: read key: %w", nodeID, err)
 		}
-		if !bytes.Equal(existing, pub) {
+		if existingAlgorithm != algorithm || !bytes.Equal(existing, pub) {
 			return false, ErrNodeKeyConflict
 		}
 	}

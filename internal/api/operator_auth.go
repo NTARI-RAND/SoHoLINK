@@ -4,21 +4,27 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+
 	"net/http"
 	"time"
 
-	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/identity"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/operator"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/sounding"
+
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
+	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/identity"
 )
 
-// OperatorHeader is the transport for an operator transmission on the node-side
-// seam: the base64 of a JSON-encoded operatorTransmissionWire in the
-// X-SohoCloud-Operator request header. Ed25519 signatures are 64 bytes so a
-// compact form fits a header; a JSON body form is the documented fallback for
-// the ML-DSA swap (much larger signatures). The design (§6) permits either; this
-// build uses the header form for the node-side handlers.
+// OperatorHeader carries the base64 JSON transmission. ML-DSA uses detached
+// signature headers so each field fits within common proxy limits and no
+// request body is needed for authentication on GET routes.
 const OperatorHeader = "X-SohoCloud-Operator"
+
+const (
+	operatorSignature0Header = "X-SohoCloud-Operator-Signature-0"
+	operatorSignature1Header = "X-SohoCloud-Operator-Signature-1"
+)
 
 // SwapRequiredHeader is set on a successful response when one of the two signing
 // keys has reached its expiration threshold, signalling the operator to rotate.
@@ -60,12 +66,9 @@ type VerifiedOperator struct {
 	Idx0, Idx1 int
 }
 
-// operatorVerifier is the subset of *operator.Repository the middleware needs.
-// Defined as an interface so tests can substitute a fake without a database.
+// operatorVerifier authenticates against one live keyset under the replay lock.
 type operatorVerifier interface {
-	GetActiveKeyMap(ctx context.Context, operatorID string) (map[int]operator.KeyRecord, error)
-	CheckAndAdvance(ctx context.Context, operatorID, coordinatorID string, seq uint64, nonce []byte, scope string, nonceExpiry time.Time) error
-	RecordUsageAndExpire(ctx context.Context, operatorID string, idx0, idx1 int) (bool, error)
+	AuthenticateTransmission(context.Context, string, operator.OperatorTransmission, time.Time) (bool, error)
 }
 
 // OperatorAuth wraps a node-side handler so it REQUIRES a valid 2-of-7 operator
@@ -74,26 +77,17 @@ type operatorVerifier interface {
 // 401, never a fall-through to a weaker authenticator. An attacker therefore
 // cannot strip the header to downgrade the route.
 //
-// coordinatorID identifies this coordinator for the per-(operator,coordinator)
-// anti-replay window. The verify order mirrors design §6:
-//
-//  1. header present and decodable,
-//     2-7. pure protocol Verify against GetActiveKeyMap (nonce length, algo,
-//     distinct indices, index range, key presence, algo-pin, sig validity),
-//     where a nil keymap (non-active operator) fails closed,
-//  8. anti-replay CAS (CheckAndAdvance) in one fail-closed transaction,
-//  9. RecordUsageAndExpire (downstream of CAS => exactly-once), setting
-//     X-Operator-Swap-Required on threshold crossing.
+// coordinatorID scopes durable replay state. Authentication checks the live
+// keyset, advances replay state, and records usage in one repository transaction.
 func OperatorAuth(repo operatorVerifier, coordinatorID string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw := r.Header.Get(OperatorHeader)
-		if raw == "" {
+		if !hasOperatorHeaders(r.Header) {
 			// REQUIRED, not additive: absence is a hard reject.
 			writeError(w, http.StatusUnauthorized, "operator transmission required")
 			return
 		}
 
-		tx, err := decodeOperatorHeader(raw)
+		tx, err := decodeOperatorHeaders(r.Header)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "malformed operator transmission")
 			return
@@ -103,44 +97,24 @@ func OperatorAuth(repo operatorVerifier, coordinatorID string, next http.Handler
 		// before the DB/verify work so a stale transmission is cheap to reject.
 		nowNano := time.Now().UnixNano()
 		windowNano := int64(operatorTimestampWindow)
-		if delta := nowNano - tx.TsUnixNano; delta > windowNano || delta < -windowNano {
+		if tx.TsUnixNano < nowNano-windowNano || tx.TsUnixNano > nowNano+windowNano {
 			writeError(w, http.StatusUnauthorized, "operator transmission timestamp outside freshness window")
 			return
 		}
 
-		// Steps 5-7: obtain keys via the single chokepoint and run pure Verify.
-		// A nil keymap (pending/verified-but-not-active/revoked operator, or a
-		// mixed-algo active set) means "authenticate nothing" — Verify against a
-		// nil map fails closed (no key at any index). A DB error is also
-		// fail-closed.
-		km, err := repo.GetActiveKeyMap(r.Context(), tx.OperatorID)
+		swapRequired, err := repo.AuthenticateTransmission(r.Context(), coordinatorID, tx, time.Now().Add(operatorNonceRetention))
 		if err != nil {
-			writeError(w, http.StatusUnauthorized, "operator not authenticated")
-			return
-		}
-		if err := tx.Verify(km); err != nil {
-			writeError(w, http.StatusUnauthorized, "operator transmission verification failed")
+			switch {
+			case errors.Is(err, operator.ErrOperatorUsage):
+				writeError(w, http.StatusInternalServerError, "operator usage accounting failed")
+			case errors.Is(err, operator.ErrOperatorReplayCheck):
+				writeError(w, http.StatusUnauthorized, "operator transmission replay rejected")
+			default:
+				writeError(w, http.StatusUnauthorized, "operator not authenticated")
+			}
 			return
 		}
 
-		// Step 8: anti-replay CAS in one fail-closed transaction. Any error
-		// (replay or DB failure) rejects — never fail open.
-		nonceExpiry := time.Now().Add(operatorNonceRetention)
-		if err := repo.CheckAndAdvance(r.Context(), tx.OperatorID, coordinatorID, tx.Seq, tx.Nonce, "production", nonceExpiry); err != nil {
-			writeError(w, http.StatusUnauthorized, "operator transmission replay rejected")
-			return
-		}
-
-		// Step 9: usage accounting + lazy expiry, downstream of the CAS so a
-		// replayed transmission (already rejected) never double-counts. A
-		// failure here does not undo the accepted transmission; log-and-proceed
-		// would leave usage under-counted, so treat a failure as fail-closed to
-		// keep expiry accounting sound.
-		swapRequired, err := repo.RecordUsageAndExpire(r.Context(), tx.OperatorID, tx.Idx0, tx.Idx1)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "operator usage accounting failed")
-			return
-		}
 		if swapRequired {
 			w.Header().Set(SwapRequiredHeader, "true")
 		}
@@ -168,6 +142,50 @@ func OperatorAuth(repo operatorVerifier, coordinatorID string, next http.Handler
 func OperatorFromContext(ctx context.Context) (VerifiedOperator, bool) {
 	v, ok := ctx.Value(operatorContextKey{}).(VerifiedOperator)
 	return v, ok
+}
+
+func hasOperatorHeaders(header http.Header) bool {
+	return len(header.Values(OperatorHeader)) != 0 ||
+		len(header.Values(operatorSignature0Header)) != 0 ||
+		len(header.Values(operatorSignature1Header)) != 0
+}
+
+func decodeOperatorHeaders(header http.Header) (operator.OperatorTransmission, error) {
+	reject := errors.New("invalid operator signature headers")
+	metadata := header.Values(OperatorHeader)
+	if len(metadata) != 1 {
+		return operator.OperatorTransmission{}, reject
+	}
+	tx, err := decodeOperatorHeader(metadata[0])
+	if err != nil {
+		return operator.OperatorTransmission{}, err
+	}
+	detached := [2][]string{header.Values(operatorSignature0Header), header.Values(operatorSignature1Header)}
+	if tx.Algo != signature.MLDSA65 {
+		if len(detached[0])+len(detached[1]) != 0 {
+			return operator.OperatorTransmission{}, reject
+		}
+		return tx, nil
+	}
+	if len(metadata[0]) > 4096 || len(tx.Sig0)+len(tx.Sig1) != 0 {
+		return operator.OperatorTransmission{}, reject
+	}
+	signatureSize := signature.Size(signature.MLDSA65)
+	for i, values := range detached {
+		if len(values) != 1 || len(values[0]) != base64.StdEncoding.EncodedLen(signatureSize) {
+			return operator.OperatorTransmission{}, reject
+		}
+		decoded, err := base64.StdEncoding.Strict().DecodeString(values[0])
+		if err != nil || len(decoded) != signatureSize {
+			return operator.OperatorTransmission{}, reject
+		}
+		if i == 0 {
+			tx.Sig0 = decoded
+		} else {
+			tx.Sig1 = decoded
+		}
+	}
+	return tx, nil
 }
 
 // decodeOperatorHeader base64-decodes and JSON-parses the OperatorHeader into a
@@ -227,6 +245,18 @@ func EncodeOperatorHeader(tx operator.OperatorTransmission) string {
 	return base64.StdEncoding.EncodeToString(jsonBytes)
 }
 
+// EncodeOperatorHeaders writes the credential for the transmission's suite.
+func EncodeOperatorHeaders(header http.Header, tx operator.OperatorTransmission) {
+	header.Del(operatorSignature0Header)
+	header.Del(operatorSignature1Header)
+	if tx.Algo == signature.MLDSA65 {
+		header.Set(operatorSignature0Header, base64.StdEncoding.EncodeToString(tx.Sig0))
+		header.Set(operatorSignature1Header, base64.StdEncoding.EncodeToString(tx.Sig1))
+		tx.Sig0, tx.Sig1 = nil, nil
+	}
+	header.Set(OperatorHeader, EncodeOperatorHeader(tx))
+}
+
 // OperatorOrSPIFFE gates a route by EITHER a valid operator transmission OR a
 // SPIFFE SVID, selected solely by the presence of the OperatorHeader:
 //
@@ -246,7 +276,7 @@ func EncodeOperatorHeader(tx operator.OperatorTransmission) string {
 func OperatorOrSPIFFE(repo operatorVerifier, coordinatorID string, spiffeGated, operatorNext http.Handler) http.Handler {
 	operatorPath := OperatorAuth(repo, coordinatorID, operatorNext)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(OperatorHeader) != "" {
+		if hasOperatorHeaders(r.Header) {
 			operatorPath.ServeHTTP(w, r)
 			return
 		}

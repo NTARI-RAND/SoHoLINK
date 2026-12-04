@@ -2,15 +2,20 @@ package api
 
 import (
 	"context"
+
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	protoop "github.com/NTARI-RAND/sohocloud-protocol/operator"
+
 	"net/http"
 	"regexp"
 	"strings"
 
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/notify"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/operator"
+
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
 )
 
 // operatorSlugPattern constrains the operator slug (id) to a known-safe charset
@@ -92,6 +97,7 @@ func (s *OnboardingServer) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /operators/{id}/keys", s.handleRegisterKeys)
 	mux.HandleFunc("POST /operators/{id}/verify/start", s.handleVerifyStart)
 	mux.HandleFunc("POST /operators/{id}/verify/check", s.handleVerifyCheck)
+	mux.HandleFunc("POST /operators/{id}/keyset-upgrade", s.handleKeysetUpgrade)
 	mux.HandleFunc("POST /operators/{id}/conformance/start", s.handleConformanceStart)
 	mux.HandleFunc("POST /operators/{id}/conformance/{run}/submit", s.handleConformanceSubmit)
 
@@ -179,12 +185,12 @@ func (s *OnboardingServer) handleApply(w http.ResponseWriter, r *http.Request) {
 }
 
 // -----------------------------------------------------------------------------
-// T1b — register exactly 7 raw-32B public keys (base64).
+// T1b — register exactly seven raw public keys (base64).
 // -----------------------------------------------------------------------------
 
 type registerKeysRequest struct {
-	Algo       string   `json:"algo"`        // "ed25519" (v0)
-	PublicKeys []string `json:"public_keys"` // exactly 7, base64 std of raw 32-byte keys, index order
+	Algo       string   `json:"algo"`        // signature algorithm
+	PublicKeys []string `json:"public_keys"` // exactly 7, base64 std of raw keys, index order
 }
 
 // handleRegisterKeys registers the operator's 7 public keys. Registering (or
@@ -200,8 +206,8 @@ func (s *OnboardingServer) handleRegisterKeys(w http.ResponseWriter, r *http.Req
 	if algo == "" {
 		algo = operator.AlgoEd25519
 	}
-	if algo != operator.AlgoEd25519 {
-		writeError(w, http.StatusBadRequest, "unsupported algo (v0 permits ed25519 only)")
+	if signature.PublicKeySize(algo) == 0 {
+		writeError(w, http.StatusBadRequest, "unsupported operator key algorithm")
 		return
 	}
 	if len(req.PublicKeys) != operator.KeyIndexCount {
@@ -215,8 +221,8 @@ func (s *OnboardingServer) handleRegisterKeys(w http.ResponseWriter, r *http.Req
 			writeError(w, http.StatusBadRequest, "public key is not valid base64")
 			return
 		}
-		if len(raw) != 32 {
-			writeError(w, http.StatusBadRequest, "each ed25519 public key must be raw 32 bytes")
+		if !signature.ValidPublicKey(algo, raw) {
+			writeError(w, http.StatusBadRequest, "each public key must match the specified algorithm")
 			return
 		}
 		pubs[i] = raw
@@ -351,6 +357,37 @@ type conformanceStartResponse struct {
 	ChallengesB []operator.ChallengeB `json:"challenges_b"`
 }
 
+func (s *OnboardingServer) handleKeysetUpgrade(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.repo.(interface {
+		StartKeysetUpgrade(context.Context, string, protoop.OperatorTransmission, [][]byte, []int) (string, []operator.ChallengeA, []operator.ChallengeB, error)
+	})
+	if !ok || s.coordinatorID == "" {
+		writeError(w, http.StatusServiceUnavailable, "operator keyset upgrades are unavailable")
+		return
+	}
+	var req struct {
+		Authorization protoop.OperatorTransmission `json:"authorization"`
+		PublicKeys    [][]byte                     `json:"public_keys"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	if req.Authorization.OperatorID != r.PathValue("id") {
+		writeError(w, http.StatusConflict, "upgrade authorization does not match the operator")
+		return
+	}
+	id, suiteA, suiteB, err := repo.StartKeysetUpgrade(r.Context(), s.coordinatorID, req.Authorization, req.PublicKeys, s.thresholds)
+	if errors.Is(err, operator.ErrKeysetUpgradeRejected) || errors.Is(err, operator.ErrReplay) {
+		writeError(w, http.StatusConflict, "upgrade authorization rejected")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not start keyset conformance")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"run_id": id, "challenges_a": suiteA, "challenges_b": suiteB})
+}
+
 // handleConformanceStart creates a run and returns the Suite A + Suite B
 // challenges (fresh CSPRNG-nonced, SoHoLINK-computed oracles). Suite C needs no
 // operator round-trip (graded server-side on submit).
@@ -429,6 +466,10 @@ func (s *OnboardingServer) handleConformanceSubmit(w http.ResponseWriter, r *htt
 	results = append(results, resC)
 
 	passed, err := s.repo.FinalizeRun(r.Context(), operatorID, runID)
+	if errors.Is(err, operator.ErrKeysetUpgradeStale) || errors.Is(err, operator.ErrKeysetUpgradeRejected) {
+		writeError(w, http.StatusConflict, "the outgoing operator keyset is no longer active")
+		return
+	}
 	if err != nil && !errors.Is(err, operator.ErrConformanceNotReady) {
 		writeError(w, http.StatusInternalServerError, "could not finalize run")
 		return

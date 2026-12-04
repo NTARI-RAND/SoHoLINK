@@ -36,7 +36,9 @@ func NewSource(ctx context.Context, socketPath string) (*Source, error) {
 // TLSClientConfig returns a *tls.Config for mTLS outbound calls that presents
 // our SVID and requires the server to present serverID.
 func TLSClientConfig(source *Source, serverID spiffeid.ID) *tls.Config {
-	return tlsconfig.MTLSClientConfig(source.x509Source, source.x509Source, tlsconfig.AuthorizeID(serverID))
+	cfg := tlsconfig.MTLSClientConfig(source.x509Source, source.x509Source, tlsconfig.AuthorizeID(serverID))
+	cfg.CurvePreferences = keyExchangeGroups()
+	return cfg
 }
 
 // TLSServerConfigOptional returns a *tls.Config that presents our SVID as
@@ -50,7 +52,14 @@ func TLSClientConfig(source *Source, serverID spiffeid.ID) *tls.Config {
 func TLSServerConfigOptional(source *Source) *tls.Config {
 	cfg := tlsconfig.TLSServerConfig(source.x509Source)
 	cfg.ClientAuth = tls.RequestClientCert
+	cfg.CurvePreferences = keyExchangeGroups()
 	return cfg
+}
+
+// keyExchangeGroups enables the standardized hybrid exchange explicitly.
+// Keep traditional groups available during mixed-version operation.
+func keyExchangeGroups() []tls.CurveID {
+	return []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
 }
 
 // BundleSource exposes the SPIRE trust-bundle source (the underlying

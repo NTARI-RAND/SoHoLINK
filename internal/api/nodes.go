@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -20,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -27,6 +27,7 @@ import (
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/metrics"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/orchestrator"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/store"
+
 )
 
 type nodePrinterInfo struct {
@@ -718,11 +719,11 @@ func handleCompleteJob(db *store.DB, registry *orchestrator.NodeRegistry) http.H
 }
 
 // nodePubkeyRequest is the JSON body for POST /nodes/pubkey (A1): out-of-band
-// enrollment of a node's sohocloud-protocol Ed25519 verification key.
+// enrollment of a node's sohocloud-protocol verification key.
 type nodePubkeyRequest struct {
 	NodeID    string `json:"node_id"`
-	PublicKey string `json:"public_key"` // standard base64 of the raw 32-byte ed25519 public key
-	Algo      string `json:"algo"`       // optional; only "ed25519" accepted in v0
+	PublicKey string `json:"public_key"` // standard base64 of the raw public key
+	Algo      string `json:"algo"`       // defaults to Ed25519 for existing clients
 }
 
 // handleRegisterNodePubkey enrolls a node's protocol verification key into
@@ -734,7 +735,7 @@ type nodePubkeyRequest struct {
 func handleRegisterNodePubkey(db *store.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req nodePubkeyRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
@@ -765,13 +766,13 @@ func handleRegisterNodePubkey(db *store.DB) http.HandlerFunc {
 		if algo == "" {
 			algo = "ed25519"
 		}
-		if algo != "ed25519" {
-			writeError(w, http.StatusBadRequest, "unsupported algo (v0 permits exactly ed25519)")
+		if signature.PublicKeySize(algo) == 0 {
+			writeError(w, http.StatusBadRequest, "unsupported protocol key algorithm")
 			return
 		}
 		key, err := base64.StdEncoding.DecodeString(req.PublicKey)
-		if err != nil || len(key) != ed25519.PublicKeySize {
-			writeError(w, http.StatusBadRequest, "public_key must be standard base64 of a 32-byte ed25519 public key")
+		if err != nil || !signature.ValidPublicKey(algo, key) {
+			writeError(w, http.StatusBadRequest, "public_key must be standard base64 of a valid key for the specified algorithm")
 			return
 		}
 
