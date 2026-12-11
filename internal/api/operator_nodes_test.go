@@ -149,7 +149,7 @@ func TestRegisterOperatorNode_ThroughServerWiring(t *testing.T) {
 	seedAPIOperator(t, db, "op-wired")
 	privs, km := testKeyset(t)
 	fv := &fakeVerifier{km: km}
-	s := New(db, orchestrator.NewNodeRegistry(), nil, "", "", "", nil, fv, "soholink-test")
+	s := New(db, orchestrator.NewNodeRegistry(), nil, "", "", "", nil, fv, "soholink-test", nil)
 	h := s.srv.Handler
 
 	id := uuid.NewString()
@@ -181,7 +181,7 @@ func TestRegisterOperatorNode_ThroughServerWiring(t *testing.T) {
 // With no operator verifier configured the route is not mounted: the request
 // falls through to the SPIFFE subtree (degraded here), never to the handler.
 func TestRegisterOperatorNode_NotMountedWithoutVerifier(t *testing.T) {
-	s := New(nil, orchestrator.NewNodeRegistry(), nil, "", "", "", nil, nil, "soholink-test")
+	s := New(nil, orchestrator.NewNodeRegistry(), nil, "", "", "", nil, nil, "soholink-test", nil)
 	body := operatorNodeBody(t, map[string]any{"node_id": uuid.NewString(), "public_key": newNodeKeyB64(t)})
 	req := httptest.NewRequest(http.MethodPost, "/operators/nodes", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
