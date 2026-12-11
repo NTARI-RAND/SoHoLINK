@@ -164,27 +164,32 @@ func (o *Orchestrator) validateSubmission(req SubmitJobRequest) error {
 		return fmt.Errorf("submit job: %w", err)
 	}
 
-	// Defense 3 (B7 commit 5): verify marketplace workload type, mapping,
-	// and allowlist entry all agree on the workload's agent type. Fail-closed
-	// on missing or unparseable allowlist (no allowlist = no submits).
+	return o.checkImage(req.WorkloadType, req.ContainerImage)
+}
+
+// checkImage is Defense 3 (B7 commit 5): verify marketplace workload type,
+// mapping, and allowlist entry all agree on the workload's agent type.
+// Fail-closed on missing or unparseable allowlist (no allowlist = no submits).
+// Shared by participant and operator submissions.
+func (o *Orchestrator) checkImage(workloadType types.MarketplaceWorkloadType, image string) error {
 	al, err := loadAllowlist(o.allowlistPath)
 	if err != nil {
 		return fmt.Errorf("submit job: %w", err)
 	}
-	entry, err := al.Lookup(req.ContainerImage)
+	entry, err := al.Lookup(image)
 	if err != nil {
 		return fmt.Errorf("submit job: image not in allowlist: %w", err)
 	}
-	expectedAgentType, ok := marketplaceToAgent[req.WorkloadType]
+	expectedAgentType, ok := marketplaceToAgent[workloadType]
 	if !ok {
 		// Should be unreachable: req.Validate() rejects unknown marketplace
 		// types, and MustValidateWorkloadMapping at startup ensures every
 		// known type has a mapping entry.
-		return fmt.Errorf("submit job: no mapping for workload type %q", req.WorkloadType)
+		return fmt.Errorf("submit job: no mapping for workload type %q", workloadType)
 	}
 	if entry.Type != expectedAgentType {
 		return fmt.Errorf("%w: marketplace=%s maps to agent=%s, but allowlist entry for %s declares agent=%s",
-			errWorkloadImageMismatch, req.WorkloadType, expectedAgentType, req.ContainerImage, entry.Type)
+			errWorkloadImageMismatch, workloadType, expectedAgentType, image, entry.Type)
 	}
 
 	return nil

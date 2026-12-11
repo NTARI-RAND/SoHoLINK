@@ -164,7 +164,7 @@ func main() {
 	}
 	protocolV0 := protocoladapter.NewHandler(adapter, idSource, idSource == nil, v0Gate)
 
-	srv := api.New(db, registry, idSource, apiAddr, metricsAddr, allowlistPath, protocolV0, repo, coordinatorID)
+	srv := api.New(db, registry, idSource, apiAddr, metricsAddr, allowlistPath, protocolV0, repo, coordinatorID, orch)
 	internalSrv := api.NewInternal(orch, internalAddr)
 
 	go func() {
