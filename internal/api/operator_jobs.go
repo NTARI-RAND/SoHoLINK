@@ -38,8 +38,9 @@ type operatorJobRequest struct {
 // its own without a verified operator, so a mis-wiring fails closed.
 //
 // 201: job placed, {"job_id","node_id"}. 400: bad request or image not
-// allowed. 404: unknown node. 409: the node is not this operator's, or cannot
-// take the job now (not listed, offline, too small, opted out).
+// allowed. 409: the node is not this operator's (unknown or someone else's,
+// one answer for both), or cannot take the job now (not listed, offline, too
+// small, opted out).
 func handleSubmitOperatorJob(sub operatorJobSubmitter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		op, ok := OperatorFromContext(r.Context())
@@ -50,8 +51,8 @@ func handleSubmitOperatorJob(sub operatorJobSubmitter) http.HandlerFunc {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
 		dec.DisallowUnknownFields()
 		var req operatorJobRequest
-		if err := dec.Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON body: only node_id, workload_type, container_image, cpu_cores, ram_mb, storage_gb and gpu_required are accepted")
+		if err := dec.Decode(&req); err != nil || dec.More() {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: one object with only node_id, workload_type, container_image, cpu_cores, ram_mb, storage_gb and gpu_required")
 			return
 		}
 		id, err := uuid.Parse(req.NodeID)
@@ -74,10 +75,9 @@ func handleSubmitOperatorJob(sub operatorJobSubmitter) http.HandlerFunc {
 		case errors.Is(err, orchestrator.ErrOperatorJobInvalid):
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
-		case errors.Is(err, store.ErrNodeNotFound):
-			writeError(w, http.StatusNotFound, "node not found")
-			return
-		case errors.Is(err, store.ErrNodeOwnedElsewhere):
+		case errors.Is(err, store.ErrNodeNotFound), errors.Is(err, store.ErrNodeOwnedElsewhere):
+			// One answer for both, so a caller learns nothing about nodes it
+			// does not own.
 			writeError(w, http.StatusConflict, "node is not registered by this operator")
 			return
 		case errors.Is(err, orchestrator.ErrNodeUnavailable):

@@ -424,16 +424,26 @@ func (o *Orchestrator) RerouteDeclinedJob(ctx context.Context, jobID string) err
 		specHash              []byte
 		consumerParticipantID string
 		previousNodeID        string
+		operatorJob           bool
 	)
 	err := o.db.Pool.QueryRow(ctx,
 		`SELECT workload_type, COALESCE(cpu_cores, 0), COALESCE(ram_mb, 0),
 		        COALESCE(storage_gb, 0), gpu_required, COALESCE(country_constraint, ''),
-		        spec_hash, COALESCE(participant_id::text, ''), COALESCE(node_id::text, '')
+		        spec_hash, COALESCE(participant_id::text, ''), COALESCE(node_id::text, ''),
+		        operator_id IS NOT NULL
 		 FROM jobs WHERE id = $1`,
 		jobID,
-	).Scan(&workloadType, &cpuCores, &ramMB, &storageGB, &gpuRequired, &countryConstraint, &specHash, &consumerParticipantID, &previousNodeID)
+	).Scan(&workloadType, &cpuCores, &ramMB, &storageGB, &gpuRequired, &countryConstraint, &specHash, &consumerParticipantID, &previousNodeID, &operatorJob)
 	if err != nil {
 		return fmt.Errorf("reroute: read job %s: %w", jobID, err)
+	}
+
+	// An operator job (migration 031) never moves to another node: the buyer
+	// chose this producer's computer and price in the frontend, and the
+	// matcher could only offer a participant's node. A declined operator job
+	// fails, so the frontend can choose again.
+	if operatorJob {
+		return o.failDeclinedOperatorJob(ctx, jobID, previousNodeID)
 	}
 
 	rows, err := o.db.Pool.Query(ctx,
@@ -559,6 +569,24 @@ func (o *Orchestrator) RerouteDeclinedJob(ctx context.Context, jobID string) err
 	return nil
 }
 
+// failDeclinedOperatorJob fails a declined operator job in place, guarded on
+// its status so a concurrent worker's move is a no-op.
+func (o *Orchestrator) failDeclinedOperatorJob(ctx context.Context, jobID, nodeID string) error {
+	ct, err := o.db.Pool.Exec(ctx,
+		`UPDATE jobs SET status = 'failed'::job_status, failure_cause = 'declined_by_node',
+		        completed_at = NOW(), updated_at = NOW()
+		 WHERE id = $1 AND status = 'declined'::job_status AND operator_id IS NOT NULL`,
+		jobID,
+	)
+	if err != nil {
+		return fmt.Errorf("reroute: fail operator job %s: %w", jobID, err)
+	}
+	if ct.RowsAffected() == 1 && nodeID != "" {
+		o.registry.AddInFlight(nodeID, -1)
+	}
+	return nil
+}
+
 // RescheduleStaleJob rebinds a scheduled job away from a node that is no
 // longer online (evicted from the registry or marked offline). Mirrors
 // RerouteDeclinedJob's exclusion + guarded-UPDATE shape, with one deliberate
@@ -578,16 +606,23 @@ func (o *Orchestrator) RescheduleStaleJob(ctx context.Context, jobID, oldNodeID 
 		gpuRequired           bool
 		countryConstraint     string
 		consumerParticipantID string
+		operatorJob           bool
 	)
 	err := o.db.Pool.QueryRow(ctx,
 		`SELECT workload_type, COALESCE(cpu_cores, 0), COALESCE(ram_mb, 0),
 		        COALESCE(storage_gb, 0), gpu_required, COALESCE(country_constraint, ''),
-		        COALESCE(participant_id::text, '')
+		        COALESCE(participant_id::text, ''), operator_id IS NOT NULL
 		 FROM jobs WHERE id = $1`,
 		jobID,
-	).Scan(&workloadType, &cpuCores, &ramMB, &storageGB, &gpuRequired, &countryConstraint, &consumerParticipantID)
+	).Scan(&workloadType, &cpuCores, &ramMB, &storageGB, &gpuRequired, &countryConstraint, &consumerParticipantID, &operatorJob)
 	if err != nil {
 		return fmt.Errorf("reschedule stale: read job %s: %w", jobID, err)
+	}
+
+	// An operator job stays on the operator's node: the node may come back,
+	// and the matcher could only offer a participant's node.
+	if operatorJob {
+		return nil
 	}
 
 	if workloadType == string(types.MarketplacePrintTraditional) ||
@@ -705,6 +740,8 @@ func (o *Orchestrator) rescheduleStale(ctx context.Context) {
 // rerouteDeclined finds all declined jobs and attempts to reroute each one.
 // Called on every tick of StartDeclineRerouteLoop.
 func (o *Orchestrator) rerouteDeclined(ctx context.Context) {
+	// Declined operator jobs are failed, never rerouted (see
+	// RerouteDeclinedJob); RerouteDeclinedJob handles both kinds.
 	rows, err := o.db.Pool.Query(ctx,
 		`SELECT id FROM jobs WHERE status = 'declined'::job_status LIMIT 100`)
 	if err != nil {

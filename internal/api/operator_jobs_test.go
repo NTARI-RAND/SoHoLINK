@@ -103,7 +103,7 @@ func TestSubmitOperatorJob_PassesOperatorAndMapsOutcomes(t *testing.T) {
 
 	for err, want := range map[error]int{
 		fmt.Errorf("%w: x", orchestrator.ErrOperatorJobInvalid): http.StatusBadRequest,
-		store.ErrNodeNotFound:                                      http.StatusNotFound,
+		store.ErrNodeNotFound:                                      http.StatusConflict,
 		store.ErrNodeOwnedElsewhere:                                http.StatusConflict,
 		fmt.Errorf("%w: offline", orchestrator.ErrNodeUnavailable): http.StatusConflict,
 		errors.New("database down"):                                http.StatusInternalServerError,
@@ -133,5 +133,18 @@ func TestSubmitOperatorJob_Wiring(t *testing.T) {
 	s.srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/operators/jobs", bytes.NewReader(b)))
 	if rec.Code == http.StatusCreated {
 		t.Error("route served without an orchestrator")
+	}
+}
+
+// Exactly one JSON object: trailing data after it is refused.
+func TestSubmitOperatorJob_TrailingDataRefused(t *testing.T) {
+	f := &fakeJobs{}
+	b, _ := json.Marshal(validJobBody())
+	body := append(b, []byte(` {"node_id":"x"}`)...)
+	req := asOperator(httptest.NewRequest(http.MethodPost, "/operators/jobs", bytes.NewReader(body)), "op-a")
+	rec := httptest.NewRecorder()
+	handleSubmitOperatorJob(f).ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || f.calls != 0 {
+		t.Errorf("trailing data: status %d, calls %d; want 400 and no submission", rec.Code, f.calls)
 	}
 }

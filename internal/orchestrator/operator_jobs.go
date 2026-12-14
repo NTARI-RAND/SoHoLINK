@@ -62,21 +62,26 @@ func (o *Orchestrator) SubmitOperatorJob(ctx context.Context, req OperatorJobReq
 	if kind, _ := MarketplaceToAgent(req.WorkloadType); kind != agent.WorkloadCompute {
 		return OperatorJobResponse{}, fmt.Errorf("%w: workload type %q is not offered for operator nodes yet (compute only)", ErrOperatorJobInvalid, req.WorkloadType)
 	}
-	if req.CPUCores < 0 || req.RAMMB < 0 || req.StorageGB < 0 {
-		return OperatorJobResponse{}, fmt.Errorf("%w: resource sizes must not be negative", ErrOperatorJobInvalid)
+	if req.CPUCores <= 0 || req.RAMMB <= 0 || req.StorageGB < 0 {
+		return OperatorJobResponse{}, fmt.Errorf("%w: cpu_cores and ram_mb must be greater than 0, storage_gb not negative", ErrOperatorJobInvalid)
 	}
 	if err := o.checkImage(req.WorkloadType, req.ContainerImage); err != nil {
 		return OperatorJobResponse{}, fmt.Errorf("%w: %v", ErrOperatorJobInvalid, err)
 	}
 
-	node, ok := o.registry.Get(req.NodeID)
-	if !ok {
-		return OperatorJobResponse{}, fmt.Errorf("%w: node has not listed itself since the coordinator started", ErrNodeUnavailable)
+	// Ownership first, from the database, with one answer for "unknown" and
+	// "someone else's": a caller learns nothing about nodes it does not own,
+	// not even whether they exist or are listed.
+	owner, err := store.NodeOperator(ctx, o.db, req.NodeID)
+	if err != nil && !errors.Is(err, store.ErrNodeNotFound) {
+		return OperatorJobResponse{}, fmt.Errorf("read node owner: %w", err)
 	}
-	if node.OperatorID != req.OperatorID {
-		// Same answer as the database check below, so a caller learns nothing
-		// about another owner's node.
+	if err != nil || owner != req.OperatorID {
 		return OperatorJobResponse{}, store.ErrNodeOwnedElsewhere
+	}
+	node, ok := o.registry.Get(req.NodeID)
+	if !ok || node.OperatorID != req.OperatorID {
+		return OperatorJobResponse{}, fmt.Errorf("%w: node has not listed itself since the coordinator started", ErrNodeUnavailable)
 	}
 	if code := placementBlocker(node, MatchRequest{
 		WorkloadType: req.WorkloadType,
