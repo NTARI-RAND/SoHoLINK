@@ -150,6 +150,17 @@ func TestOperatorJob_EndToEnd(t *testing.T) {
 	if resp, _ := submit(cloudyHTTP, job); resp.StatusCode != http.StatusConflict {
 		t.Fatalf("unlisted node: status %d, want 409", resp.StatusCode)
 	}
+	// A caller learns nothing about nodes it does not own: an unknown node and
+	// another operator's node get the same answer, listed or not.
+	_, unknown := submit(cloudyHTTP, map[string]any{"node_id": uuid.NewString(), "workload_type": "batch_compute", "container_image": opJobImage, "cpu_cores": 1, "ram_mb": 512})
+	_, othersUnlisted := submit(otherHTTP, job)
+	if unknown["error"] == "" || unknown["error"] != othersUnlisted["error"] {
+		t.Errorf("unknown node %q vs another operator's unlisted node %q: want one answer", unknown["error"], othersUnlisted["error"])
+	}
+	zero := map[string]any{"node_id": nodeID, "workload_type": "batch_compute", "container_image": opJobImage, "cpu_cores": 0, "ram_mb": 0}
+	if resp, _ := submit(cloudyHTTP, zero); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("zero-size job: status %d, want 400", resp.StatusCode)
+	}
 
 	l := listing.CapabilityListing{NodeID: protoidentity.NodeID(nodeID), Class: listing.ClassStandard,
 		Capacity: listing.Capacity{VCPUs: 4, MemMB: 8192, DiskMB: 100 * 1024},
@@ -159,14 +170,15 @@ func TestOperatorJob_EndToEnd(t *testing.T) {
 		t.Fatalf("listing: %v", err)
 	}
 
-	if resp, _ := submit(otherHTTP, job); resp.StatusCode != http.StatusConflict {
-		t.Errorf("another operator's job on this node: status %d, want 409", resp.StatusCode)
+	resp0, othersListed := submit(otherHTTP, job)
+	if resp0.StatusCode != http.StatusConflict || othersListed["error"] != unknown["error"] {
+		t.Errorf("another operator's listed node: status %d %q; want 409 and the same answer as an unknown node", resp0.StatusCode, othersListed["error"])
 	}
 	printJob := map[string]any{"node_id": nodeID, "workload_type": "print_3d", "container_image": opJobImage}
 	if resp, _ := submit(cloudyHTTP, printJob); resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("print job: status %d, want 400 (compute only for now)", resp.StatusCode)
 	}
-	tooBig := map[string]any{"node_id": nodeID, "workload_type": "batch_compute", "container_image": opJobImage, "cpu_cores": 64}
+	tooBig := map[string]any{"node_id": nodeID, "workload_type": "batch_compute", "container_image": opJobImage, "cpu_cores": 64, "ram_mb": 1024}
 	if resp, _ := submit(cloudyHTTP, tooBig); resp.StatusCode != http.StatusConflict {
 		t.Errorf("job larger than the node: status %d, want 409", resp.StatusCode)
 	}
@@ -228,5 +240,8 @@ func TestOperatorJob_EndToEnd(t *testing.T) {
 	// The database refuses a job with two submitters.
 	if _, err := db.Pool.Exec(ctx, `INSERT INTO jobs (participant_id, operator_id, node_id, workload_type) VALUES ($1, 'op-jobs', $2, 'batch_compute')`, pid, nodeID); err == nil {
 		t.Error("a job with both a participant and an operator was accepted")
+	}
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO jobs (node_id, workload_type) VALUES ($1, 'batch_compute')`, nodeID); err == nil {
+		t.Error("a job with no submitter was accepted")
 	}
 }

@@ -5,13 +5,17 @@
 -- member money: the buyer pays the producer through the frontend, so an
 -- operator job carries no participant, no Stripe charge, and no metering row.
 --
--- At most one submitter. Existing jobs keep participant_id; operator jobs set
--- operator_id and leave participant_id NULL. The job's node must belong to the
--- same operator; that is checked in the submitting transaction.
+-- Exactly one submitter, as migration 030 does for node owners. Every existing
+-- job has participant_id (SubmitJob requires a consumer, and participants
+-- cannot be deleted while jobs reference them), so the check validates; if a
+-- row ever violated it, this migration fails loudly rather than skipping it.
+-- Operator jobs set operator_id and leave participant_id NULL. The job's node
+-- must belong to the same operator; that is checked in the submitting
+-- transaction.
 ALTER TABLE jobs
     ADD COLUMN operator_id TEXT REFERENCES operators(id) ON DELETE RESTRICT;
 
 ALTER TABLE jobs
-    ADD CONSTRAINT jobs_one_submitter CHECK (participant_id IS NULL OR operator_id IS NULL);
+    ADD CONSTRAINT jobs_one_submitter CHECK ((participant_id IS NULL) <> (operator_id IS NULL));
 
 CREATE INDEX idx_jobs_operator_id ON jobs (operator_id) WHERE operator_id IS NOT NULL;
