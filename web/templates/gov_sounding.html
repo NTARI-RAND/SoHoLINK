@@ -49,8 +49,8 @@
     <text x="{{$c.AxisX}}" y="{{.Y}}" dx="-6" dy="3" text-anchor="end" class="chart-ylab">{{.Label}}</text>
   {{end}}
   {{range .Series}}
-    <polyline points="{{.Points}}" fill="none" stroke="{{.Hue}}" stroke-width="2"/>
-    {{range .Dots}}<circle cx="{{.X}}" cy="{{.Y}}" r="3" fill="{{.Hue}}"/>{{end}}
+    {{$hue := .Hue}}{{range .Segments}}<polyline points="{{.}}" fill="none" stroke="{{$hue}}" stroke-width="2"/>{{end}}
+    {{range .Dots}}<circle cx="{{.X}}" cy="{{.Y}}" r="3" fill="{{$hue}}"/>{{end}}
   {{end}}
   {{range .XLabels}}
     <text x="{{.X}}" y="{{.Y}}" text-anchor="middle" class="chart-xlab">{{.S}}</text>
