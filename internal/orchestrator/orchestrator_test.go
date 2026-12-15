@@ -816,6 +816,44 @@ func TestNodeRegistry_AddInFlight_Concurrent(t *testing.T) {
 	}
 }
 
+// A node re-registering with refreshed hardware still has its placed jobs.
+// The registry owns InFlight, so Register must keep it rather than reset it
+// to the caller's zero value.
+func TestNodeRegistry_Register_KeepsInFlight(t *testing.T) {
+	r := NewNodeRegistry()
+	r.Register(newOnlineNode("node-busy", "US", 8, 16384, 100, false))
+	r.Register(newOnlineNode("node-idle", "US", 8, 16384, 100, false))
+	r.AddInFlight("node-busy", +1)
+
+	r.Register(newOnlineNode("node-busy", "US", 16, 32768, 200, false))
+
+	inFlight := func() map[string]int {
+		t.Helper()
+		candidates, err := r.FindMatch(MatchRequest{CPUCores: 1})
+		if err != nil {
+			t.Fatalf("FindMatch: %v", err)
+		}
+		got := make(map[string]int, len(candidates))
+		for _, c := range candidates {
+			got[c.NodeID] = c.InFlight
+		}
+		return got
+	}
+
+	got := inFlight()
+	if got["node-busy"] != 1 || got["node-idle"] != 0 {
+		t.Fatalf("InFlight after hardware refresh = %v, want node-busy 1, node-idle 0", got)
+	}
+	if entry, _ := r.Get("node-busy"); entry.HardwareProfile.CPUCores != 16 {
+		t.Errorf("CPUCores = %d, want the refreshed 16", entry.HardwareProfile.CPUCores)
+	}
+
+	r.AddInFlight("node-busy", -1)
+	if got := inFlight(); got["node-busy"] != 0 {
+		t.Errorf("InFlight after completion = %d, want 0", got["node-busy"])
+	}
+}
+
 func TestNodeRegistry_IsOnline(t *testing.T) {
 	r := NewNodeRegistry()
 	r.Register(newOnlineNode("node-online", "US", 8, 16384, 100, false))
