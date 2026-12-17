@@ -199,7 +199,7 @@ func floatGrid(maxVal float64) []svgGrid {
 
 // buildBarChart lays out one bar per (label, value) pair with a single hue. Used
 // for the rung distribution and the congestus (jobs-against-ceiling) series.
-func buildBarChart(labels []string, values []int, hue, hueLabel string) barChartVM {
+func buildBarChart(labels []string, values []int, hue, hueLabel string, zeroIsData bool) barChartVM {
 	vm := barChartVM{W: soundChartW, H: soundChartH, BaseY: round2(soundBaseY()), AxisX: soundPadL, SingleHue: hue, HueLabel: hueLabel}
 	maxVal := 0
 	for _, v := range values {
@@ -207,16 +207,21 @@ func buildBarChart(labels []string, values []int, hue, hueLabel string) barChart
 			maxVal = v
 		}
 	}
-	if len(values) == 0 || maxVal == 0 {
+	if len(values) == 0 || (maxVal == 0 && !zeroIsData) {
 		vm.Empty = true
 		return vm
 	}
-	vm.Grid = intGrid(maxVal)
+	base := soundBaseY()
+	var scale float64
+	if maxVal == 0 {
+		vm.Grid = []svgGrid{{Y: base, Label: "0"}}
+	} else {
+		vm.Grid = intGrid(maxVal)
+		scale = soundPlotH() / float64(maxVal)
+	}
 	n := len(values)
 	slot := soundPlotW() / float64(n)
 	barW := slot * 0.62
-	scale := soundPlotH() / float64(maxVal)
-	base := soundBaseY()
 	for i, v := range values {
 		x := soundPadL + slot*float64(i) + (slot-barW)/2
 		h := float64(v) * scale
@@ -486,7 +491,7 @@ func (g *GovernanceServer) handleAdminSoundingPage(w http.ResponseWriter, r *htt
 	distLabels = append(distLabels, "unplaced")
 	distValues = append(distValues, distByRung[""])
 	data.DistRows = append(data.DistRows, distRow{Rung: "unplaced", Count: distByRung[""]})
-	data.Dist = buildBarChart(distLabels, distValues, "#00b4d8", "Jobs")
+	data.Dist = buildBarChart(distLabels, distValues, "#00b4d8", "Jobs", false)
 
 	// Time axis shared by charts 2-4.
 	buckets := soundingDayBuckets(soundingBucketCount)
@@ -505,13 +510,15 @@ func (g *GovernanceServer) handleAdminSoundingPage(w http.ResponseWriter, r *htt
 	}
 	congAgainst := make([]int, len(buckets))
 	congTotal := make([]int, len(buckets))
+	hasJobsInChart := false
 	for _, c := range cong {
 		if i, ok := idxOf[bucketKey(c.Bucket)]; ok {
 			congAgainst[i] = c.AgainstCeiling
 			congTotal[i] = c.Total
+			hasJobsInChart = hasJobsInChart || c.Total > 0
 		}
 	}
-	data.Congestus = buildBarChart(xLabels, congAgainst, "#00b4d8", "Against ceiling")
+	data.Congestus = buildBarChart(xLabels, congAgainst, "#00b4d8", "Against ceiling", hasJobsInChart)
 	for i, b := range buckets {
 		data.CongestusRows = append(data.CongestusRows, congestusRow{
 			Bucket: b.Format("01/02"), Total: congTotal[i], AgainstCeiling: congAgainst[i],
