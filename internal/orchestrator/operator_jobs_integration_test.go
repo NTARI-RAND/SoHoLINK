@@ -6,10 +6,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/orchestrator"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/store"
 )
 
@@ -102,5 +107,108 @@ func TestOperatorJob_NodeDeclines_FailsInPlace(t *testing.T) {
 	status, node = jobState(t, f, jobID)
 	if status != "failed" || node != opNode {
 		t.Errorf("after a direct reroute: %s on %s; want failed on %s", status, node, opNode)
+	}
+}
+
+// An operator may choose the job id, so that asking again after a lost answer
+// finds the same job. A repeat returns the job already placed (even when the
+// node is now offline), writes nothing new, and different work under the same
+// id, or an id another job already uses, is refused.
+func TestOperatorJob_ChosenJobID_Repeatable(t *testing.T) {
+	f, opNode, jobID := operatorJobFixture(t)
+	ctx := context.Background()
+	same := orchestrator.OperatorJobRequest{
+		JobID: jobID, OperatorID: "op-reap", NodeID: opNode, WorkloadType: "batch_compute",
+		ContainerImage: "soholink/compute-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		CPUCores:       1, RAMMB: 512,
+	}
+
+	// The node is not in the registry (offline); the repeat still finds the job.
+	resp, err := f.orch.SubmitOperatorJob(ctx, same)
+	if err != nil || !resp.Existing || resp.JobID != jobID || resp.NodeID != opNode {
+		t.Fatalf("repeat = %+v, %v; want the existing job", resp, err)
+	}
+	countJobs := func() int {
+		t.Helper()
+		var n int
+		if err := f.db.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE operator_id = 'op-reap'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := countJobs(); n != 1 {
+		t.Errorf("jobs after a repeat = %d, want 1", n)
+	}
+
+	bigger := same
+	bigger.CPUCores = 2
+	if _, err := f.orch.SubmitOperatorJob(ctx, bigger); !errors.Is(err, orchestrator.ErrJobIDConflict) {
+		t.Errorf("same id, different work = %v; want ErrJobIDConflict", err)
+	}
+
+	var participantJob string
+	if err := f.db.Pool.QueryRow(ctx,
+		`INSERT INTO jobs (participant_id, node_id, workload_type) VALUES ($1, $2, 'batch_compute') RETURNING id::text`,
+		f.consumerID, f.nodeID).Scan(&participantJob); err != nil {
+		t.Fatal(err)
+	}
+	taken := same
+	taken.JobID = participantJob
+	if _, err := f.orch.SubmitOperatorJob(ctx, taken); !errors.Is(err, orchestrator.ErrJobIDConflict) {
+		t.Errorf("id of a participant's job = %v; want ErrJobIDConflict", err)
+	}
+
+	upper := same
+	upper.JobID = strings.ToUpper(jobID)
+	if _, err := f.orch.SubmitOperatorJob(ctx, upper); !errors.Is(err, orchestrator.ErrOperatorJobInvalid) {
+		t.Errorf("uppercase id = %v; want ErrOperatorJobInvalid", err)
+	}
+	if n := countJobs(); n != 1 {
+		t.Errorf("jobs after refusals = %d, want 1", n)
+	}
+}
+
+// Many repeats at once with a new id place exactly one job: one call places
+// it, every other call gets it back as existing.
+func TestOperatorJob_ChosenJobID_ConcurrentRepeats(t *testing.T) {
+	f, opNode, _ := operatorJobFixture(t)
+	ctx := context.Background()
+	f.registry.Register(orchestrator.NodeEntry{NodeID: opNode, OperatorID: "op-reap", NodeClass: "A", Status: "online",
+		LastHeartbeat: time.Now(), HardwareProfile: orchestrator.HardwareProfile{CPUCores: 8, RAMMB: 16384, StorageGB: 100}})
+	req := orchestrator.OperatorJobRequest{
+		JobID: uuid.NewString(), OperatorID: "op-reap", NodeID: opNode, WorkloadType: "batch_compute",
+		ContainerImage: "soholink/compute-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		CPUCores:       1, RAMMB: 512,
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	results := make([]orchestrator.OperatorJobResponse, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = f.orch.SubmitOperatorJob(ctx, req)
+		}(i)
+	}
+	wg.Wait()
+	placed := 0
+	for i := range results {
+		if errs[i] != nil || results[i].JobID != req.JobID {
+			t.Errorf("call %d = %+v, %v", i, results[i], errs[i])
+		}
+		if !results[i].Existing {
+			placed++
+		}
+	}
+	if placed != 1 {
+		t.Errorf("%d calls placed the job, want exactly 1", placed)
+	}
+	var rows int
+	if err := f.db.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id = $1`, req.JobID).Scan(&rows); err != nil || rows != 1 {
+		t.Errorf("rows = %d (%v), want 1", rows, err)
+	}
+	if e, _ := f.registry.Get(opNode); e.InFlight != 1 {
+		t.Errorf("in-flight count = %d, want 1 (repeats must not count)", e.InFlight)
 	}
 }
