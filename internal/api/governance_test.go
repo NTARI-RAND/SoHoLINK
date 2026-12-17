@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/json"
 	"net/http"
@@ -317,4 +318,24 @@ func TestNewGovernanceServer_RejectsMismatchedKeyHalves(t *testing.T) {
 		t.Fatalf("mismatched key halves: got %v, want ErrGovernanceBadKey", err)
 	}
 	_ = time.Now
+}
+
+func TestGovernancePublishesMLDSA65FeeDeclaration(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &fakeGovRepo{}
+	config := GovernanceConfig{Addr: "127.0.0.1:8090", CoordinatorID: "soholink", CoordinatorMLDSA65Key: key}
+	server, err := NewGovernanceServer(repo, notify.NewLogNotifier(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := postGov(govMux(server), "/admin/fees", `{"contributor_share_bps":6500,"platform_fee_bps":3500,"seq":1,"effective_at":"2026-08-01T00:00:00Z"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("publish fees returned %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(repo.published) != 1 || !repo.published[0].VerifyMLDSA65(key.PublicKey().Bytes()) {
+		t.Fatal("published fee declaration has no valid ML-DSA-65 signature")
+	}
 }

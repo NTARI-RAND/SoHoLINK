@@ -19,6 +19,7 @@ package protocoladapter
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,6 +32,7 @@ import (
 	protoidentity "github.com/NTARI-RAND/sohocloud-protocol/identity"
 	"github.com/NTARI-RAND/sohocloud-protocol/listing"
 	"github.com/NTARI-RAND/sohocloud-protocol/liveness"
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/identity"
@@ -58,12 +60,13 @@ type FeeSource interface {
 
 // Adapter implements coordinator.Coordinator over SoHoLINK's internals.
 type Adapter struct {
-	db            *store.DB
-	registry      *orchestrator.NodeRegistry
-	repo          FeeSource
-	coordinatorID string
-	coordKey      ed25519.PrivateKey // signs employment.Assignment offers; declaration SIGNING stays :8090-only
-	tokenSecret   []byte             // reserved: bespoke job-token issuance if /v0 ever needs it
+	db              *store.DB
+	registry        *orchestrator.NodeRegistry
+	repo            FeeSource
+	coordinatorID   string
+	coordMLDSA65Key *mldsa.PrivateKey
+	coordKey        ed25519.PrivateKey // signs employment.Assignment offers; declaration SIGNING stays :8090-only
+	tokenSecret     []byte             // reserved: bespoke job-token issuance if /v0 ever needs it
 }
 
 var _ coordinator.Coordinator = (*Adapter)(nil)
@@ -88,6 +91,16 @@ func New(
 		coordKey:      coordKey,
 		tokenSecret:   tokenSecret,
 	}
+}
+
+// NewMLDSA65 selects ML-DSA-65 for new coordinator signatures.
+func NewMLDSA65(db *store.DB, registry *orchestrator.NodeRegistry, repo FeeSource, coordinatorID string, key *mldsa.PrivateKey, tokenSecret []byte) (*Adapter, error) {
+	if _, err := signature.SignMLDSA65(key, []byte("soholink-assignment-key-self-test-v1")); err != nil {
+		return nil, err
+	}
+	adapter := New(db, registry, repo, coordinatorID, nil, tokenSecret)
+	adapter.coordMLDSA65Key = key
+	return adapter, nil
 }
 
 // bind enforces SPEC §2: the caller must be bound to the node named in the
@@ -126,23 +139,43 @@ func (a *Adapter) bind(ctx context.Context, n protoidentity.NodeID) error {
 	return ErrNoIdentity
 }
 
-// nodeKey resolves the node's enrolled ed25519 verification key.
-func (a *Adapter) nodeKey(ctx context.Context, nodeID string) (ed25519.PublicKey, error) {
-	var key []byte
+// nodeKey resolves the trusted key and suite together. The wire signature
+// cannot select or downgrade the suite registered for the node.
+func (a *Adapter) nodeKey(ctx context.Context, nodeID string) (protocolKey, error) {
+	var key protocolKey
 	err := a.db.Pool.QueryRow(ctx,
-		`SELECT public_key FROM node_protocol_keys WHERE node_id = $1`,
+		`SELECT public_key, algo FROM node_protocol_keys WHERE node_id = $1`,
 		nodeID,
-	).Scan(&key)
+	).Scan(&key.public, &key.algorithm)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("node %s: %w", nodeID, ErrNoProtocolKey)
+			return protocolKey{}, fmt.Errorf("node %s: %w", nodeID, ErrNoProtocolKey)
 		}
-		return nil, fmt.Errorf("load protocol key for %s: %w", nodeID, err)
+		return protocolKey{}, fmt.Errorf("load protocol key for %s: %w", nodeID, err)
 	}
-	if len(key) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("node %s: stored protocol key has invalid length %d", nodeID, len(key))
+	if !signature.ValidPublicKey(key.algorithm, key.public) {
+		return protocolKey{}, fmt.Errorf("node %s: invalid stored protocol key for %q", nodeID, key.algorithm)
 	}
-	return ed25519.PublicKey(key), nil
+	return key, nil
+}
+
+type protocolKey struct {
+	public    []byte
+	algorithm string
+}
+
+func (key protocolKey) verify(message interface {
+	Verify(ed25519.PublicKey) bool
+	VerifyMLDSA65([]byte) bool
+}) bool {
+	switch key.algorithm {
+	case signature.Ed25519:
+		return message.Verify(ed25519.PublicKey(key.public))
+	case signature.MLDSA65:
+		return message.VerifyMLDSA65(key.public)
+	default:
+		return false
+	}
 }
 
 // seqColumn names the two persisted Seq counters. Only these constants are
@@ -190,7 +223,7 @@ func (a *Adapter) SubmitListing(ctx context.Context, l listing.CapabilityListing
 	if err != nil {
 		return err
 	}
-	if !l.Verify(pub) {
+	if !pub.verify(l) {
 		return fmt.Errorf("listing from %s: %w", nodeID, ErrBadSignature)
 	}
 	if err := a.bumpSeq(ctx, nodeID, seqListing, l.Seq); err != nil {
@@ -287,7 +320,7 @@ func (a *Adapter) Heartbeat(ctx context.Context, h liveness.Heartbeat) error {
 	if err != nil {
 		return err
 	}
-	if !h.Verify(pub) {
+	if !pub.verify(h) {
 		return fmt.Errorf("heartbeat from %s: %w", nodeID, ErrBadSignature)
 	}
 	if err := a.bumpSeq(ctx, nodeID, seqHeartbeat, h.Seq); err != nil {
@@ -322,6 +355,10 @@ func (a *Adapter) PollJobs(ctx context.Context, id protoidentity.NodeID) ([]empl
 		return nil, fmt.Errorf("poll jobs for %s: fee declaration: %w", id, err)
 	}
 
+	if a.coordMLDSA65Key != nil && !decl.VerifyMLDSA65(a.coordMLDSA65Key.PublicKey().Bytes()) {
+		return nil, fmt.Errorf("poll jobs for %s: no fee declaration signed with the configured ML-DSA-65 key", id)
+	}
+
 	jobs, err := store.PollScheduledJobs(ctx, a.db, string(id))
 	if err != nil {
 		return nil, fmt.Errorf("poll jobs for %s: %w", id, err)
@@ -331,7 +368,13 @@ func (a *Adapter) PollJobs(ctx context.Context, id protoidentity.NodeID) ([]empl
 	out := make([]employment.Assignment, 0, len(jobs))
 	for _, j := range jobs {
 		asg := assignmentForJob(j, id, decl.Terms, offeredAt)
-		asg.Sign(a.coordKey)
+		if a.coordMLDSA65Key != nil {
+			if err := asg.SignMLDSA65(a.coordMLDSA65Key); err != nil {
+				return nil, fmt.Errorf("sign assignment for %s: %w", id, err)
+			}
+		} else {
+			asg.Sign(a.coordKey)
+		}
 		out = append(out, asg)
 	}
 	return out, nil
@@ -373,7 +416,7 @@ func (a *Adapter) Decline(ctx context.Context, d employment.Decline) error {
 	if err != nil {
 		return err
 	}
-	if !d.Verify(pub) {
+	if !pub.verify(d) {
 		return fmt.Errorf("decline from %s: %w", nodeID, ErrBadSignature)
 	}
 
@@ -427,7 +470,7 @@ func (a *Adapter) ReportJob(ctx context.Context, r employment.JobReport) error {
 	if err != nil {
 		return err
 	}
-	if !r.Verify(pub) {
+	if !pub.verify(r) {
 		return fmt.Errorf("report from %s: %w", nodeID, ErrBadSignature)
 	}
 

@@ -165,11 +165,7 @@ func (r *Repository) StartConformanceRun(ctx context.Context, operatorID string)
 	// One challenge per suite (A, B) is sufficient for the liveness proof;
 	// distinct nonces/fields make each fresh. Suite C is generated + graded on
 	// submit and needs no operator round-trip.
-	chA, err := r.issueChallengeA(ctx, tx, newRunID, operatorID, 0, algo)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	chB, err := r.issueChallengeB(ctx, tx, newRunID, operatorID, 0, algo)
+	chA, chB, err := r.issueChallengePair(ctx, tx, newRunID, operatorID, algo)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -178,6 +174,15 @@ func (r *Repository) StartConformanceRun(ctx context.Context, operatorID string)
 		return "", nil, nil, fmt.Errorf("operator: commit start-run: %w", err)
 	}
 	return newRunID, []ChallengeA{chA}, []ChallengeB{chB}, nil
+}
+
+func (r *Repository) issueChallengePair(ctx context.Context, tx pgx.Tx, runID, operatorID, algorithm string) (ChallengeA, ChallengeB, error) {
+	a, err := r.issueChallengeA(ctx, tx, runID, operatorID, 0, algorithm)
+	if err != nil {
+		return ChallengeA{}, ChallengeB{}, err
+	}
+	b, err := r.issueChallengeB(ctx, tx, runID, operatorID, 0, algorithm)
+	return a, b, err
 }
 
 // issueChallengeA generates fresh OperatorTransmission fields, computes the
@@ -395,7 +400,8 @@ func (r *Repository) gradeChallenge(
 
 	// Confirm the run belongs to the operator.
 	var runOperator string
-	if err := tx.QueryRow(ctx, `SELECT operator_id FROM conformance_runs WHERE run_id = $1`, runID).Scan(&runOperator); err != nil {
+	var upgradeKeys [][]byte
+	if err := tx.QueryRow(ctx, `SELECT operator_id, upgrade_keys FROM conformance_runs WHERE run_id = $1`, runID).Scan(&runOperator, &upgradeKeys); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ChallengeResult{}, ErrConformanceRunNotFound
 		}
@@ -441,13 +447,12 @@ func (r *Repository) gradeChallenge(
 		return prior, nil
 	}
 
-	// Load the operator's active keymap for verification (through the same gated
-	// chokepoint semantics would return nil for a non-active operator; during
-	// onboarding the operator is NOT active yet, so we read the raw active keys
-	// via the tx helper — conformance runs precede activation by design).
-	km, err := r.activeKeyMapTx(ctx, tx, operatorID)
-	if err != nil {
-		return ChallengeResult{}, err
+	km := upgradeKeyMap(upgradeKeys)
+	if upgradeKeys == nil {
+		km, err = r.activeKeyMapTx(ctx, tx, operatorID)
+		if err != nil {
+			return ChallengeResult{}, err
+		}
 	}
 
 	expected := map[string]json.RawMessage{}
@@ -696,8 +701,14 @@ func (r *Repository) FinalizeRun(ctx context.Context, operatorID, runID string) 
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	var runOperator string
-	if err := tx.QueryRow(ctx, `SELECT operator_id FROM conformance_runs WHERE run_id = $1`, runID).Scan(&runOperator); err != nil {
+	var runOperator, status string
+	var upgradeKeys [][]byte
+	var previousHash []byte
+	var thresholds []int32
+	if err := tx.QueryRow(ctx, `
+		SELECT operator_id, status, upgrade_keys, upgrade_source_hash, upgrade_thresholds
+		FROM conformance_runs WHERE run_id = $1 FOR UPDATE`,
+		runID).Scan(&runOperator, &status, &upgradeKeys, &previousHash, &thresholds); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, ErrConformanceRunNotFound
 		}
@@ -705,6 +716,9 @@ func (r *Repository) FinalizeRun(ctx context.Context, operatorID, runID string) 
 	}
 	if runOperator != operatorID {
 		return false, ErrConformanceRunNotFound
+	}
+	if upgradeKeys != nil && status == "passed" {
+		return true, nil
 	}
 
 	// Count challenges and passed challenges, and confirm each of A/B/C is present
@@ -756,6 +770,12 @@ func (r *Repository) FinalizeRun(ctx context.Context, operatorID, runID string) 
 			return false, fmt.Errorf("operator: commit not-passed: %w", err)
 		}
 		return false, ErrConformanceNotReady
+	}
+
+	if upgradeKeys != nil {
+		if err := r.activateKeysetUpgrade(ctx, tx, operatorID, previousHash, upgradeKeys, thresholds); err != nil {
+			return false, err
+		}
 	}
 
 	// All three suites green. Bind the keyset hash (H sorted active pubkeys) on
