@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/sounding"
@@ -126,10 +127,13 @@ type svgDot struct{ X, Y float64 }
 // svgLegend is one legend swatch.
 type svgLegend struct{ Hue, Label string }
 
-// svgSeries is one polyline series with its dots.
+// svgSeries is one line series with its dots. Segments holds one polyline
+// "points" list per unbroken run of samples; a missing sample ends a run, so
+// the chart never draws across a gap.
 type svgSeries struct {
-	Hue, Label, Points string
-	Dots               []svgDot
+	Hue, Label string
+	Segments   []string
+	Dots       []svgDot
 }
 
 type barChartVM struct {
@@ -294,21 +298,28 @@ func buildLineChart(xLabels []string, series [][]*float64, legend []svgLegend) l
 	base := soundBaseY()
 	xAt := func(i int) float64 { return soundPadL + slot*float64(i) + slot/2 }
 	for s, vals := range series {
-		var pts string
+		var segments []string
+		var run []string
 		var dots []svgDot
+		// A run needs two points to draw a line; a lone sample shows as its dot.
+		endRun := func() {
+			if len(run) > 1 {
+				segments = append(segments, strings.Join(run, " "))
+			}
+			run = nil
+		}
 		for i, v := range vals {
 			if v == nil {
+				endRun()
 				continue
 			}
 			x := round2(xAt(i))
 			y := round2(base - *v*scale)
-			if pts != "" {
-				pts += " "
-			}
-			pts += fmt.Sprintf("%g,%g", x, y)
+			run = append(run, fmt.Sprintf("%g,%g", x, y))
 			dots = append(dots, svgDot{X: x, Y: y})
 		}
-		vm.Series = append(vm.Series, svgSeries{Hue: legend[s].Hue, Label: legend[s].Label, Points: pts, Dots: dots})
+		endRun()
+		vm.Series = append(vm.Series, svgSeries{Hue: legend[s].Hue, Label: legend[s].Label, Segments: segments, Dots: dots})
 	}
 	for i, lab := range xLabels {
 		vm.XLabels = append(vm.XLabels, svgText{X: round2(xAt(i)), Y: base + 14, S: lab})
