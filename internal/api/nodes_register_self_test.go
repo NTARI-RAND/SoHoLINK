@@ -18,7 +18,7 @@ func seedSelfNode(t *testing.T, db *store.DB, participantID, nodeID string) {
 	t.Helper()
 	if _, err := db.Pool.Exec(context.Background(), `
 		INSERT INTO nodes (id, participant_id, node_class, hostname, country_code, region, hardware_profile, opt_out_compute)
-		VALUES ($1, $2, 'C', 'self-host', 'US', 'us-east', '{"cpu_cores": 2, "ram_mb": 4096}', TRUE)`,
+		VALUES ($1, $2, 'C', 'self-host', 'US', 'us-east', '{"CPUCores": 2, "RAMMB": 4096}', TRUE)`,
 		nodeID, participantID,
 	); err != nil {
 		t.Fatalf("seed node: %v", err)
@@ -36,7 +36,7 @@ func storedCores(t *testing.T, db *store.DB, nodeID string) int {
 	t.Helper()
 	var cores int
 	if err := db.Pool.QueryRow(context.Background(),
-		`SELECT (hardware_profile->>'cpu_cores')::int FROM nodes WHERE id = $1`, nodeID,
+		`SELECT (hardware_profile->>'CPUCores')::int FROM nodes WHERE id = $1`, nodeID,
 	).Scan(&cores); err != nil {
 		t.Fatalf("read hardware: %v", err)
 	}
@@ -51,13 +51,25 @@ func TestRegisterSelf_StartupThenHeartbeat(t *testing.T) {
 	ps := newAPIServer(t, db)
 	pid := seedAPIParticipant(t, db, "self_start@test.com")
 	seedSelfNode(t, db, pid, selfNodeID)
+	// As the claim stored hardware before the record names were fixed.
+	if _, err := db.Pool.Exec(context.Background(),
+		`UPDATE nodes SET hardware_profile = '{"cpu_cores": 2, "ram_mb": 4096}' WHERE id = $1`, selfNodeID,
+	); err != nil {
+		t.Fatalf("store wire names: %v", err)
+	}
 
 	w := postJSONAs(t, ps.handleRegisterNode, "/nodes/register", selfRegisterBody(selfNodeID), selfNodeID)
 	if w.Code != http.StatusOK {
 		t.Fatalf("register: %d: %s", w.Code, w.Body.String())
 	}
 	if got := storedCores(t, db, selfNodeID); got != 8 {
-		t.Errorf("stored cpu_cores = %d, want 8", got)
+		t.Errorf("stored CPUCores = %d, want 8", got)
+	}
+	var hasWireNames bool
+	if err := db.Pool.QueryRow(context.Background(),
+		`SELECT hardware_profile ?| ARRAY['cpu_cores', 'ram_mb'] FROM nodes WHERE id = $1`, selfNodeID,
+	).Scan(&hasWireNames); err != nil || hasWireNames {
+		t.Errorf("wire names left in the stored hardware (%v)", err)
 	}
 	entry, ok := ps.registry.Get(selfNodeID)
 	if !ok {
@@ -148,7 +160,7 @@ func TestRegisterSelf_Refused(t *testing.T) {
 	}
 
 	if got := storedCores(t, db, selfNodeID); got != 2 {
-		t.Errorf("a refused request changed cpu_cores to %d", got)
+		t.Errorf("a refused request changed CPUCores to %d", got)
 	}
 	for _, id := range []string{selfNodeID, otherNodeID} {
 		if _, ok := ps.registry.Get(id); ok {

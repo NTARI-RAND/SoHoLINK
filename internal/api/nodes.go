@@ -260,7 +260,17 @@ func refreshOwnNode(w http.ResponseWriter, r *http.Request, db *store.DB, regist
 		return
 	}
 
-	hwJSON, err := json.Marshal(req.HardwareProfile)
+	// Stored under the record's names, which metering and the marketplace read.
+	// The agent's wire names (cpu_cores, ram_mb, ...) are removed below where an
+	// older claim stored them.
+	hw := orchestrator.HardwareProfile{
+		CPUCores:      req.HardwareProfile.CPUCores,
+		RAMMB:         req.HardwareProfile.RAMMB,
+		GPUPresent:    req.HardwareProfile.GPUPresent,
+		StorageGB:     req.HardwareProfile.StorageGB,
+		BandwidthMbps: req.HardwareProfile.BandwidthMbps,
+	}
+	hwJSON, err := json.Marshal(hw)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to encode hardware profile")
 		return
@@ -272,7 +282,8 @@ func refreshOwnNode(w http.ResponseWriter, r *http.Request, db *store.DB, regist
 	err = db.Pool.QueryRow(r.Context(), `
 		UPDATE nodes SET
 			status           = 'online'::node_status,
-			hardware_profile = hardware_profile || $2::jsonb,
+			hardware_profile = (hardware_profile - 'cpu_cores' - 'ram_mb' - 'gpu_present'
+			                    - 'storage_gb' - 'bandwidth_mbps') || $2::jsonb,
 			updated_at       = NOW()
 		WHERE id = $1
 		RETURNING COALESCE(participant_id::text, ''), COALESCE(operator_id, ''),
@@ -311,13 +322,7 @@ func refreshOwnNode(w http.ResponseWriter, r *http.Request, db *store.DB, regist
 	entry.NodeID = req.NodeID
 	entry.Status = "online"
 	entry.LastHeartbeat = time.Now()
-	entry.HardwareProfile = orchestrator.HardwareProfile{
-		CPUCores:      req.HardwareProfile.CPUCores,
-		RAMMB:         req.HardwareProfile.RAMMB,
-		GPUPresent:    req.HardwareProfile.GPUPresent,
-		StorageGB:     req.HardwareProfile.StorageGB,
-		BandwidthMbps: req.HardwareProfile.BandwidthMbps,
-	}
+	entry.HardwareProfile = hw
 	registry.Register(entry)
 
 	w.Header().Set("Content-Type", "application/json")
