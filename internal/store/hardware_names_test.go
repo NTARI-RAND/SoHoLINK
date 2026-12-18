@@ -40,20 +40,17 @@ func TestMigration032_RenamesWireNames(t *testing.T) {
 	both := seed("hw032-both", `{"CPUCores": 2, "RAMMB": 2048, "cpu_cores": 6, "Platform": "linux"}`)
 	record := seed("hw032-record", `{"CPUCores": 8, "RAMMB": 16384}`)
 
-	// Before the migration, metering cannot read the claimed node.
+	// The job asks for more cores than the node has, so its bill shows whether
+	// metering reads the node's CPUCores.
 	var jobID string
 	if err := db.Pool.QueryRow(ctx,
 		`INSERT INTO jobs (participant_id, node_id, workload_type, status, amount_cents,
 		                   cpu_cores, ram_mb, started_at, completed_at)
-		 VALUES ($1, $2, 'app_hosting', 'completed', 0, 2, 4096, NOW() - INTERVAL '1 hour', NOW())
+		 VALUES ($1, $2, 'app_hosting', 'completed', 0, 16, 4096, NOW() - INTERVAL '1 hour', NOW())
 		 RETURNING id`, pid, claimed,
 	).Scan(&jobID); err != nil {
 		t.Fatalf("seed job: %v", err)
 	}
-	if err := store.ComputeMetering(ctx, db, jobID); err == nil {
-		t.Fatal("ComputeMetering read wire names; the test no longer shows the fault")
-	}
-
 	sql, err := os.ReadFile("migrations/032_hardware_profile_names.up.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -83,8 +80,11 @@ func TestMigration032_RenamesWireNames(t *testing.T) {
 	if err := store.ComputeMetering(ctx, db, jobID); err != nil {
 		t.Fatalf("ComputeMetering after migration: %v", err)
 	}
-	var rows int
-	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM job_metering WHERE job_id = $1`, jobID).Scan(&rows); err != nil || rows != 1 {
-		t.Errorf("metering rows = %d (%v), want 1", rows, err)
+	var coreHours float64
+	if err := db.Pool.QueryRow(ctx, `SELECT cpu_core_hours FROM job_metering WHERE job_id = $1`, jobID).Scan(&coreHours); err != nil {
+		t.Fatalf("no metering row: %v", err)
+	}
+	if coreHours < 3.9 || coreHours > 4.1 {
+		t.Errorf("cpu_core_hours = %v, want 4 (16 cores asked, capped at the node's 4, for 1 hour)", coreHours)
 	}
 }

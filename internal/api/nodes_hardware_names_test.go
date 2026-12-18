@@ -17,7 +17,8 @@ func wireHardware() map[string]any {
 }
 
 // assertStoredHardware checks that a node's stored hardware uses the record's
-// names, and that metering can read it for a completed job on that node.
+// names, and that metering reads it: the job asks for more cores than the node
+// has, so the bill is capped at the stored CPUCores.
 func assertStoredHardware(t *testing.T, db *store.DB, participantID, nodeID string) {
 	t.Helper()
 	ctx := context.Background()
@@ -45,7 +46,7 @@ func assertStoredHardware(t *testing.T, db *store.DB, participantID, nodeID stri
 	if err := db.Pool.QueryRow(ctx, `
 		INSERT INTO jobs (participant_id, node_id, workload_type, status, amount_cents,
 		                  cpu_cores, ram_mb, started_at, completed_at)
-		VALUES ($1, $2, 'app_hosting', 'completed', 0, 2, 4096, NOW() - INTERVAL '2 hours', NOW())
+		VALUES ($1, $2, 'app_hosting', 'completed', 0, 16, 4096, NOW() - INTERVAL '2 hours', NOW())
 		RETURNING id`, participantID, nodeID,
 	).Scan(&jobID); err != nil {
 		t.Fatalf("seed job: %v", err)
@@ -60,7 +61,7 @@ func assertStoredHardware(t *testing.T, db *store.DB, participantID, nodeID stri
 		t.Fatalf("no metering row for a job on this node: %v", err)
 	}
 	if coreHours < 7.9 || coreHours > 8.1 {
-		t.Errorf("cpu_core_hours = %v, want 8 (4 cores for 2 hours)", coreHours)
+		t.Errorf("cpu_core_hours = %v, want 8 (16 cores asked, capped at the node's 4, for 2 hours)", coreHours)
 	}
 }
 
