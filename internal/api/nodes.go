@@ -143,24 +143,28 @@ func handleRegisterNode(db *store.DB, registry *orchestrator.NodeRegistry) http.
 			return
 		}
 
+		// Stored under the record's names, not the agent's wire names: metering
+		// and the marketplace read CPUCores and RAMMB.
+		hw := orchestrator.HardwareProfile{
+			CPUCores:      req.HardwareProfile.CPUCores,
+			RAMMB:         req.HardwareProfile.RAMMB,
+			GPUPresent:    req.HardwareProfile.GPUPresent,
+			StorageGB:     req.HardwareProfile.StorageGB,
+			BandwidthMbps: req.HardwareProfile.BandwidthMbps,
+		}
+
 		registry.Register(orchestrator.NodeEntry{
-			NodeID:        req.NodeID,
-			ParticipantID: req.ProviderID,
-			NodeClass:     req.NodeClass,
-			CountryCode:   req.CountryCode,
-			Region:        req.Region,
-			Status:        "online",
-			LastHeartbeat: time.Now(),
-			HardwareProfile: orchestrator.HardwareProfile{
-				CPUCores:      req.HardwareProfile.CPUCores,
-				RAMMB:         req.HardwareProfile.RAMMB,
-				GPUPresent:    req.HardwareProfile.GPUPresent,
-				StorageGB:     req.HardwareProfile.StorageGB,
-				BandwidthMbps: req.HardwareProfile.BandwidthMbps,
-			},
+			NodeID:          req.NodeID,
+			ParticipantID:   req.ProviderID,
+			NodeClass:       req.NodeClass,
+			CountryCode:     req.CountryCode,
+			Region:          req.Region,
+			Status:          "online",
+			LastHeartbeat:   time.Now(),
+			HardwareProfile: hw,
 		})
 
-		hwJSON, err := json.Marshal(req.HardwareProfile)
+		hwJSON, err := json.Marshal(hw)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to encode hardware profile")
 			return
@@ -262,7 +266,17 @@ func handleClaimNode(db *store.DB, registry *orchestrator.NodeRegistry) http.Han
 			hostname = "unknown"
 		}
 
-		hwJSON, err := json.Marshal(req.HardwareProfile)
+		// Stored under the record's names, not the agent's wire names: metering
+		// and the marketplace read CPUCores and RAMMB.
+		hw := orchestrator.HardwareProfile{
+			CPUCores:      req.HardwareProfile.CPUCores,
+			RAMMB:         req.HardwareProfile.RAMMB,
+			GPUPresent:    req.HardwareProfile.GPUPresent,
+			StorageGB:     req.HardwareProfile.StorageGB,
+			BandwidthMbps: req.HardwareProfile.BandwidthMbps,
+		}
+
+		hwJSON, err := json.Marshal(hw)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to encode hardware profile")
 			return
@@ -333,20 +347,14 @@ func handleClaimNode(db *store.DB, registry *orchestrator.NodeRegistry) http.Han
 
 		// Register in in-memory registry so the node appears immediately.
 		registry.Register(orchestrator.NodeEntry{
-			NodeID:      nodeID,
-			ParticipantID: participantID,
-			NodeClass:   "C",
-			CountryCode: req.CountryCode,
-			Region:      req.Region,
-			Status:      "online",
-			LastHeartbeat: time.Now(),
-			HardwareProfile: orchestrator.HardwareProfile{
-				CPUCores:      req.HardwareProfile.CPUCores,
-				RAMMB:         req.HardwareProfile.RAMMB,
-				GPUPresent:    req.HardwareProfile.GPUPresent,
-				StorageGB:     req.HardwareProfile.StorageGB,
-				BandwidthMbps: req.HardwareProfile.BandwidthMbps,
-			},
+			NodeID:          nodeID,
+			ParticipantID:   participantID,
+			NodeClass:       "C",
+			CountryCode:     req.CountryCode,
+			Region:          req.Region,
+			Status:          "online",
+			LastHeartbeat:   time.Now(),
+			HardwareProfile: hw,
 		})
 
 		// Generate a per-node HMAC secret for telemetry signing. Returned once;

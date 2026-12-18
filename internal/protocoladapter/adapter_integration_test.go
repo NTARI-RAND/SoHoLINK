@@ -180,9 +180,9 @@ func TestAdapter_SubmitListing_UpdatesNodeAndRegistry(t *testing.T) {
 	var cpuCores, ramMB, storageGB int
 	if err := f.db.Pool.QueryRow(ctx,
 		`SELECT node_class::text,
-		        (hardware_profile->>'cpu_cores')::int,
-		        (hardware_profile->>'ram_mb')::int,
-		        (hardware_profile->>'storage_gb')::int
+		        (hardware_profile->>'CPUCores')::int,
+		        (hardware_profile->>'RAMMB')::int,
+		        (hardware_profile->>'StorageGB')::int
 		 FROM nodes WHERE id = $1`, f.nodeID,
 	).Scan(&nodeClass, &cpuCores, &ramMB, &storageGB); err != nil {
 		t.Fatalf("query node: %v", err)
