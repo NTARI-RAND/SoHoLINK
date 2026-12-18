@@ -214,8 +214,14 @@ func TestSubmitJobRequest_Validate(t *testing.T) {
 			errContains: "must be positive",
 		},
 		{
-			name:    "print job without cores",
-			req:     SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplacePrint3D},
+			name:        "print job without cores",
+			req:         SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplacePrint3D},
+			wantErr:     true,
+			errContains: "must be positive",
+		},
+		{
+			name:    "print job with cores and memory",
+			req:     SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplacePrint3D, CPUCores: 1, RAMMB: 512},
 			wantErr: false,
 		},
 		{
@@ -597,6 +603,8 @@ func TestSubmitJob_PrintConfirmGate_FlagOff_WritesScheduled(t *testing.T) {
 		ConsumerID:     "c1",
 		WorkloadType:   types.MarketplacePrintTraditional,
 		ContainerImage: "soholink/print-worker@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		CPUCores:       1,
+		RAMMB:          512,
 	})
 	// Expected: fails at FindMatch ("find nodes: no available nodes match request"),
 	// not at any print-confirmation-specific path.
