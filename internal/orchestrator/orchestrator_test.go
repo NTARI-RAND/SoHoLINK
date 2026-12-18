@@ -192,7 +192,30 @@ func TestSubmitJobRequest_Validate(t *testing.T) {
 	}{
 		{
 			name:    "valid",
-			req:     SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplaceAppHosting},
+			req:     SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplaceAppHosting, CPUCores: 1, RAMMB: 512},
+			wantErr: false,
+		},
+		{
+			name:        "compute job without cores",
+			req:         SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplaceAppHosting, RAMMB: 512},
+			wantErr:     true,
+			errContains: "must be positive",
+		},
+		{
+			name:        "storage job without memory",
+			req:         SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplaceObjectStorage, CPUCores: 1},
+			wantErr:     true,
+			errContains: "must be positive",
+		},
+		{
+			name:        "negative storage",
+			req:         SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplaceBatchCompute, CPUCores: 1, RAMMB: 512, StorageGB: -1},
+			wantErr:     true,
+			errContains: "must be positive",
+		},
+		{
+			name:    "print job without cores",
+			req:     SubmitJobRequest{ConsumerID: "c", WorkloadType: types.MarketplacePrint3D},
 			wantErr: false,
 		},
 		{
@@ -267,6 +290,8 @@ func TestSubmitJob_RejectsImageNotInAllowlist(t *testing.T) {
 		ConsumerID:     "c1",
 		WorkloadType:   types.MarketplaceAppHosting,
 		ContainerImage: "soholink/other-worker@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		CPUCores:       1,
+		RAMMB:          512,
 	})
 	if err == nil {
 		t.Fatal("expected error for image not in allowlist, got nil")
@@ -296,6 +321,8 @@ func TestSubmitJob_RejectsMappingInconsistency(t *testing.T) {
 		ConsumerID:     "c1",
 		WorkloadType:   types.MarketplaceAIInference,
 		ContainerImage: "soholink/storage-worker@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		CPUCores:       1,
+		RAMMB:          512,
 	})
 	if err == nil {
 		t.Fatal("expected error for workload type mismatch, got nil")

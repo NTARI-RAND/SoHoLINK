@@ -73,6 +73,13 @@ func (r SubmitJobRequest) Validate() error {
 	if !r.WorkloadType.IsValid() {
 		return fmt.Errorf("unknown WorkloadType %q", r.WorkloadType)
 	}
+	// A non-print job is billed for the cores and memory it asks for, and its
+	// container is held to that share (store.ComputeMetering, agent.JobCaps).
+	isPrint := r.WorkloadType == types.MarketplacePrintTraditional || r.WorkloadType == types.MarketplacePrint3D
+	if !isPrint && (r.CPUCores <= 0 || r.RAMMB <= 0 || r.StorageGB < 0) {
+		return fmt.Errorf("CPUCores and RAMMB must be positive and StorageGB not negative, got %d, %d and %d",
+			r.CPUCores, r.RAMMB, r.StorageGB)
+	}
 	return nil
 }
 

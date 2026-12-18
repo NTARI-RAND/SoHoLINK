@@ -27,6 +27,11 @@ type DispatchedJob struct {
 	Image        string
 	PrinterID    string
 	WorkloadType string
+
+	// The job's share of the node (see jobShareSQL): the agent holds the
+	// container to it, and metering bills it.
+	CPUCores int
+	RAMMB    int64
 }
 
 // PollScheduledJobs returns the node's scheduled jobs and atomically flips
@@ -35,13 +40,17 @@ type DispatchedJob struct {
 // consumer owns the polling node are never dispatched to it.
 func PollScheduledJobs(ctx context.Context, db *DB, nodeID string) ([]DispatchedJob, error) {
 	rows, err := db.Pool.Query(ctx,
-		`SELECT id, COALESCE(job_token, ''), COALESCE(container_image, ''), COALESCE(printer_id, ''),
-		        workload_type::text
-		 FROM jobs
-		 WHERE node_id = $1 AND status = 'scheduled'::job_status
+		`SELECT j.id, COALESCE(j.job_token, ''), COALESCE(j.container_image, ''), COALESCE(j.printer_id, ''),
+		        j.workload_type::text, share.cores, share.ram_mb
+		 FROM jobs j
+		 JOIN nodes n ON n.id = j.node_id
+		 LEFT JOIN resource_profiles rp ON rp.node_id = n.id AND rp.is_default = TRUE
+		 CROSS JOIN LATERAL (`+jobShareSQL+`
+		 ) share
+		 WHERE j.node_id = $1 AND j.status = 'scheduled'::job_status
 		 AND NOT (
-		     workload_type IN ('print_traditional'::workload_type, 'print_3d'::workload_type)
-		     AND participant_id = (SELECT participant_id FROM nodes WHERE id = $1)
+		     j.workload_type IN ('print_traditional'::workload_type, 'print_3d'::workload_type)
+		     AND j.participant_id = (SELECT participant_id FROM nodes WHERE id = $1)
 		 )`,
 		nodeID,
 	)
@@ -54,7 +63,7 @@ func PollScheduledJobs(ctx context.Context, db *DB, nodeID string) ([]Dispatched
 	var jobIDs []string
 	for rows.Next() {
 		var j DispatchedJob
-		if err := rows.Scan(&j.JobID, &j.JobToken, &j.Image, &j.PrinterID, &j.WorkloadType); err != nil {
+		if err := rows.Scan(&j.JobID, &j.JobToken, &j.Image, &j.PrinterID, &j.WorkloadType, &j.CPUCores, &j.RAMMB); err != nil {
 			return nil, fmt.Errorf("poll scheduled jobs: scan: %w", err)
 		}
 		jobs = append(jobs, j)

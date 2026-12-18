@@ -104,6 +104,9 @@ type jobEntry struct {
 	JobToken  string `json:"job_token"`
 	Image     string `json:"container_image"`
 	PrinterID string `json:"printer_id,omitempty"`
+	// The job's billed share of the node; the agent holds the container to it.
+	CPUCores int   `json:"cpu_cores"`
+	RAMMB    int64 `json:"ram_mb"`
 }
 
 func registerNodeRoutes(mux *http.ServeMux, db *store.DB, registry *orchestrator.NodeRegistry) {
@@ -645,6 +648,8 @@ func handleGetJobs(db *store.DB) http.HandlerFunc {
 				JobToken:  d.JobToken,
 				Image:     d.Image,
 				PrinterID: d.PrinterID,
+				CPUCores:  d.CPUCores,
+				RAMMB:     d.RAMMB,
 			})
 		}
 

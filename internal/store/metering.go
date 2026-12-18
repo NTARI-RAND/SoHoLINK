@@ -9,14 +9,27 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// ComputeMetering calculates resource consumption and earnings for a completed
-// job and writes a record to job_metering.
+// jobShareSQL is a job's share of its node: the cores and memory the job asked
+// for (jobs.cpu_cores, jobs.ram_mb), capped at what the node offers (its
+// CPUCores, and its RAMMB times the default profile's ram_pct). The node's
+// hardware is self-reported, so it can only lower the share, never raise it.
+// LEAST skips a missing (NULL) node value; GREATEST(0, ...) stops a negative
+// report from turning a bill into a credit.
 //
-// It bills the job's own share: the cores and memory the job asked for
-// (jobs.cpu_cores, jobs.ram_mb), capped at what the node offers (its CPUCores,
-// and its RAMMB times the default profile's ram_pct). The node's hardware is
-// self-reported, so it can only lower the bill, never raise it. A missing node
-// value leaves the job's request uncapped; a negative one bills nothing.
+// It expects the aliases j (jobs), n (the job's node) and rp (the node's
+// default resource_profiles row, LEFT JOINed). ComputeMetering bills this share
+// and PollScheduledJobs sends it to the agent as the container's limit, so what
+// a job pays for and what it may use come from one formula.
+const jobShareSQL = `
+		    SELECT GREATEST(0, LEAST(COALESCE(j.cpu_cores, 0),
+		                             (n.hardware_profile->>'CPUCores')::int))   AS cores,
+		           GREATEST(0, LEAST(COALESCE(j.ram_mb, 0)::bigint,
+		                             (n.hardware_profile->>'RAMMB')::bigint
+		                                 * COALESCE(rp.ram_pct, 100) / 100))    AS ram_mb`
+
+// ComputeMetering calculates resource consumption and earnings for a completed
+// job and writes a record to job_metering. It bills the job's share (see
+// jobShareSQL), the same share the agent holds the job's container to.
 //
 // It is idempotent — calling it twice for the same job is safe. Returns nil if the job is not found or not yet
 // completed (started_at / completed_at not set).
@@ -39,14 +52,7 @@ func ComputeMetering(ctx context.Context, db *DB, jobID string) error {
 		FROM jobs j
 		JOIN nodes n ON n.id = j.node_id
 		LEFT JOIN resource_profiles rp ON rp.node_id = n.id AND rp.is_default = TRUE
-		CROSS JOIN LATERAL (
-		    -- LEAST skips a NULL (missing) node value; GREATEST(0, ...) stops a
-		    -- negative report from turning the bill into a credit.
-		    SELECT GREATEST(0, LEAST(COALESCE(j.cpu_cores, 0),
-		                             (n.hardware_profile->>'CPUCores')::int))   AS cores,
-		           GREATEST(0, LEAST(COALESCE(j.ram_mb, 0)::bigint,
-		                             (n.hardware_profile->>'RAMMB')::bigint
-		                                 * COALESCE(rp.ram_pct, 100) / 100))    AS ram_mb
+		CROSS JOIN LATERAL (`+jobShareSQL+`
 		) share
 		WHERE j.id = $1
 		  AND j.started_at IS NOT NULL
