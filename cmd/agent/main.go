@@ -93,7 +93,6 @@ func runMain(ctx context.Context) {
 			log.Fatalf("save config: %v", err)
 		}
 		slog.Info("node claimed and config saved", "node_id", nodeCfg.NodeID, "path", confPath)
-		afterClaim()
 
 		// Write SPIRE agent config if the control plane returned a join token.
 		if nodeCfg.SpireJoinToken != "" {
@@ -152,6 +151,10 @@ plugins {
 			)
 		}
 	}
+
+	// The node is claimed: agent.conf was loaded or just saved. Runs on every
+	// start, before anything below can stop the agent.
+	onClaimed()
 
 	// Wait for the SPIRE Workload API socket before constructing HeartbeatAgent.
 	// On first run the SPIRE agent needs time to attest to the server.

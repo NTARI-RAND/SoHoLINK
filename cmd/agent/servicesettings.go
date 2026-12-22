@@ -14,7 +14,7 @@ import (
 // agent.conf already: claim the node first by running the agent once in an
 // elevated console with AGENT_REGISTER_TOKEN set, then run --install. The MSI
 // does write the token for the first claim, and the service removes it once
-// the node is claimed (afterClaim).
+// the node is claimed (onClaimed).
 var serviceEnvKeys = []string{
 	"AGENT_CONTROL_PLANE_ADDR",
 	"SPIFFE_ENDPOINT_SOCKET",
@@ -55,10 +55,12 @@ func mergeServiceEnvironment(existing []string, getenv func(string) string) []st
 	return out
 }
 
-// afterClaim runs once, after the node is claimed and agent.conf is saved.
-// The Windows service sets it to remove the one-time registration token from
-// the service's Environment value, which any local user can read.
-var afterClaim = func() {}
+// onClaimed runs on every start, once the node is claimed (agent.conf was
+// loaded or just saved). The Windows service sets it to remove the one-time
+// registration token from the service's Environment value, which any local
+// user can read. Running it on every start also removes a token that a
+// reinstall wrote again, and retries a removal that failed.
+var onClaimed = func() {}
 
 // withoutSetting returns lines without the NAME=value line for name, and
 // whether there was one.

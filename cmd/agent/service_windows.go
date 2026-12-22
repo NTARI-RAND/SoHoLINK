@@ -95,7 +95,7 @@ func runAsService() error {
 		// info level. In the agent, the log package reports only failures.
 		log.SetOutput(eventLogWriter{el: el, kind: "error"})
 	}
-	afterClaim = dropRegisterToken
+	onClaimed = dropRegisterToken
 	slog.Info("agent service starting")
 
 	ctx, cancel := context.WithCancel(context.Background())

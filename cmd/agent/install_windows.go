@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/agent"
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -129,7 +130,9 @@ func dropRegisterToken() {
 // writeServiceEnvironment copies the agent settings that are set in this
 // shell (serviceEnvKeys) into the service's Environment value: a multi-string
 // value on the service's own key, the one place Windows reads a service's
-// environment from. Settings already there and not set in this shell stay.
+// environment from. Settings already there and not set in this shell stay,
+// except a registration token once the node is claimed: it is used, and any
+// local user can read the key.
 func writeServiceEnvironment() error {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, serviceKeyPath, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
@@ -142,7 +145,10 @@ func writeServiceEnvironment() error {
 		return fmt.Errorf("install service: read environment: %w", err)
 	}
 	env := mergeServiceEnvironment(existing, os.Getenv)
-	if len(env) == 0 {
+	if _, err := agent.LoadConfig(agent.DefaultConfigPath()); err == nil {
+		env, _ = withoutSetting(env, "AGENT_REGISTER_TOKEN")
+	}
+	if len(env) == 0 && len(existing) == 0 {
 		return nil
 	}
 	if err := k.SetStringsValue("Environment", env); err != nil {
