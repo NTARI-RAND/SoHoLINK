@@ -100,3 +100,36 @@ func TestCompleteJob_OperatorJobIsNotMetered(t *testing.T) {
 		t.Errorf("metering rows = %d (%v); want 0", rows, err)
 	}
 }
+
+// The same job id twice writes one job; the second returns ErrJobIDTaken.
+// OperatorJobByID reads back what was written, and an unknown id is
+// ErrJobNotFound.
+func TestCreateOperatorJob_SameIDOnce(t *testing.T) {
+	db := connectTestDB(t)
+	ctx := context.Background()
+	seedOperator(t, db, "op-job-id")
+	t.Cleanup(func() {
+		db.Pool.Exec(context.Background(), `DELETE FROM jobs WHERE operator_id = 'op-job-id'`) //nolint:errcheck
+	})
+	nodeID := uuid.NewString()
+	if _, err := store.RegisterOperatorNode(ctx, db, "op-job-id", nodeID, newKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	j := operatorJob("op-job-id", nodeID)
+	j.StorageGB, j.GPURequired = 3, true
+	if err := store.CreateOperatorJob(ctx, db, j, "tok-a-"+j.ID); err != nil {
+		t.Fatal(err)
+	}
+	again := j
+	again.CPUCores = 4
+	if err := store.CreateOperatorJob(ctx, db, again, "tok-b-"+j.ID); !errors.Is(err, store.ErrJobIDTaken) {
+		t.Errorf("same id again = %v; want ErrJobIDTaken", err)
+	}
+	got, err := store.OperatorJobByID(ctx, db, j.ID)
+	if err != nil || got != j {
+		t.Errorf("read back = %+v, %v; want %+v", got, err, j)
+	}
+	if _, err := store.OperatorJobByID(ctx, db, uuid.NewString()); !errors.Is(err, store.ErrJobNotFound) {
+		t.Errorf("unknown id = %v; want ErrJobNotFound", err)
+	}
+}

@@ -74,6 +74,8 @@ func TestSubmitOperatorJob_BadInput_400(t *testing.T) {
 		"node not a uuid":      func(b map[string]any) { b["node_id"] = "node-1" },
 		"node uppercase uuid":  func(b map[string]any) { b["node_id"] = strings.ToUpper(uuid.NewString()) },
 		"cpu cores not number": func(b map[string]any) { b["cpu_cores"] = "two" },
+		"job id not a uuid":    func(b map[string]any) { b["job_id"] = "job-1" },
+		"job id uppercase":     func(b map[string]any) { b["job_id"] = strings.ToUpper(uuid.NewString()) },
 	}
 	for name, mutate := range cases {
 		f := &fakeJobs{}
@@ -106,6 +108,7 @@ func TestSubmitOperatorJob_PassesOperatorAndMapsOutcomes(t *testing.T) {
 		store.ErrNodeNotFound:                                      http.StatusConflict,
 		store.ErrNodeOwnedElsewhere:                                http.StatusConflict,
 		fmt.Errorf("%w: offline", orchestrator.ErrNodeUnavailable): http.StatusConflict,
+		orchestrator.ErrJobIDConflict:                              http.StatusConflict,
 		errors.New("database down"):                                http.StatusInternalServerError,
 	} {
 		f := &fakeJobs{err: err}
@@ -146,5 +149,23 @@ func TestSubmitOperatorJob_TrailingDataRefused(t *testing.T) {
 	handleSubmitOperatorJob(f).ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || f.calls != 0 {
 		t.Errorf("trailing data: status %d, calls %d; want 400 and no submission", rec.Code, f.calls)
+	}
+}
+
+// A chosen job_id reaches the orchestrator; a repeat that found the job
+// already placed answers 200 with that job instead of 201.
+func TestSubmitOperatorJob_ChosenJobID(t *testing.T) {
+	id := uuid.NewString()
+	body := validJobBody()
+	body["job_id"] = id
+	f := &fakeJobs{resp: orchestrator.OperatorJobResponse{JobID: id, NodeID: "n"}}
+	if rec := postOperatorJob(t, handleSubmitOperatorJob(f), "op-a", body); rec.Code != http.StatusCreated || f.got[0].JobID != id {
+		t.Fatalf("first: status %d, job id reaching the orchestrator %q", rec.Code, f.got[0].JobID)
+	}
+	f.resp.Existing = true
+	rec := postOperatorJob(t, handleSubmitOperatorJob(f), "op-a", body)
+	var resp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); rec.Code != http.StatusOK || err != nil || resp["job_id"] != id {
+		t.Errorf("repeat: status %d, %s; want 200 with job %s", rec.Code, rec.Body, id)
 	}
 }
