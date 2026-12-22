@@ -1741,40 +1741,32 @@ func (ps *PortalServer) handleAddProfile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Verify the node belongs to the authenticated provider.
-	var participantID string
-	err = ps.db.Pool.QueryRow(r.Context(),
-		`SELECT participant_id FROM nodes WHERE id = $1`,
-		nodeID,
-	).Scan(&participantID)
-	if err != nil {
+	// The store checks that the node belongs to the authenticated provider,
+	// and it refuses a new default while a job is dispatched to the node or
+	// running on it: the default sets the job's share, which the job is held
+	// to at dispatch and billed for at completion.
+	err = store.AddResourceProfile(r.Context(), ps.db, claims.UserID, store.ResourceProfileInput{
+		NodeID:          nodeID,
+		Name:            name,
+		IsDefault:       isDefault,
+		CPUEnabled:      cpuEnabled,
+		RAMPct:          ramPct,
+		StorageGB:       storageGB,
+		BandwidthMbps:   bandwidthMbps,
+		PriceMultiplier: priceMultiplier,
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, store.ErrNodeNotFound):
 		http.Error(w, "node not found", http.StatusNotFound)
 		return
-	}
-	if participantID != claims.UserID {
+	case errors.Is(err, store.ErrNotNodeOwner):
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
-	}
-
-	// Clear any existing default for this node before inserting a new one.
-	if isDefault {
-		_, err = ps.db.Pool.Exec(r.Context(),
-			`UPDATE resource_profiles SET is_default = FALSE WHERE node_id = $1`,
-			nodeID,
-		)
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-	}
-
-	_, err = ps.db.Pool.Exec(r.Context(),
-		`INSERT INTO resource_profiles
-		 (node_id, name, is_default, cpu_enabled, gpu_pct, ram_pct, storage_gb, bandwidth_mbps, price_multiplier)
-		 VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)`,
-		nodeID, name, isDefault, cpuEnabled, ramPct, storageGB, bandwidthMbps, priceMultiplier,
-	)
-	if err != nil {
+	case errors.Is(err, store.ErrNodeBusy):
+		http.Error(w, "This node has a job running. Change its default profile after the job ends.", http.StatusConflict)
+		return
+	default:
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
