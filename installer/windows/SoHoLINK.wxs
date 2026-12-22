@@ -148,9 +148,18 @@
     </ComponentGroup>
 
     <ComponentGroup Id="DataDirComponents" Directory="SOHOLINKDATAFOLDER">
-      <!-- Create %PROGRAMDATA%\SoHoLINK so the agent can write agent.conf -->
+      <!-- Create %PROGRAMDATA%\SoHoLINK so the agent can write agent.conf.
+           The folder holds the node's secrets (agent.conf, spire-agent.conf,
+           spire\keys). %PROGRAMDATA% lets every local user read files and
+           create new ones below it, so this folder gets its own protected
+           DACL instead: full control for SYSTEM and Administrators only,
+           nothing inherited. The agent sets the same DACL when it starts
+           (internal/agent/datadir.go, dataDirSDDL); a test keeps the two
+           strings equal. -->
       <Component Id="DataDir">
-        <CreateFolder />
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
         <RegistryValue Root="HKLM"
                        Key="Software\NTARI\SoHoLINK"
                        Name="DataDir"
