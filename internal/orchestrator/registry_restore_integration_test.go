@@ -65,6 +65,10 @@ func TestRestoreNode_FromStoredRecord(t *testing.T) {
 		t.Fatalf("seed job: %v", err)
 	}
 
+	if _, err := db.Pool.Exec(ctx, `UPDATE nodes SET opt_out_compute = TRUE WHERE id = $1`, nodeID); err != nil {
+		t.Fatalf("set opt-out: %v", err)
+	}
+
 	registry := orchestrator.NewNodeRegistry() // a restarted orchestrator
 	restored, err := orchestrator.RestoreNode(ctx, db, registry, nodeID)
 	if err != nil || !restored {
@@ -86,6 +90,9 @@ func TestRestoreNode_FromStoredRecord(t *testing.T) {
 	}
 	if !registry.IsOnline(nodeID) {
 		t.Error("restored node is not online")
+	}
+	if !got.OptOutCompute {
+		t.Error("restored node lost its stored compute opt-out")
 	}
 
 	// A second call finds the node registered and only counts a heartbeat.

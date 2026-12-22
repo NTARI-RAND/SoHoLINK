@@ -13,12 +13,13 @@ import (
 var ErrNotNodeOwner = errors.New("store: node belongs to another participant")
 
 // ErrNodeBusy is returned when a node's default resource profile would change
-// while a job is dispatched to the node or running on it. The default profile
-// sets the job's share (jobShareSQL): the agent holds the container to the
-// share sent at dispatch, and metering bills the share read at completion. A
-// change between the two would bill a different share from the one the job
-// was held to.
-var ErrNodeBusy = errors.New("store: node has a dispatched or running job")
+// while a job is placed on the node and not finished (awaiting confirmation,
+// scheduled, dispatched or running). The default profile sets the job's share
+// (jobShareSQL) and its price terms (cpu_enabled, storage_gb,
+// price_multiplier): the agent holds the container to the share sent at
+// dispatch, and metering bills the profile read at completion. A change in
+// between would bill a job differently from how it was placed and held.
+var ErrNodeBusy = errors.New("store: node has a job placed on it")
 
 // ResourceProfileInput is one resource profile that an owner adds to a node.
 type ResourceProfileInput struct {
@@ -34,13 +35,13 @@ type ResourceProfileInput struct {
 
 // AddResourceProfile adds a resource profile to a node owned by ownerID. A new
 // default profile replaces the old default, and it is refused with ErrNodeBusy
-// while a job is dispatched to the node or running on it. A profile that is not
-// the default changes no job's share, so it is always accepted.
+// while a job is placed on the node and not finished. A profile that is not the
+// default changes no job's terms, so it is always accepted.
 //
 // The node row is locked FOR UPDATE for the whole change. PollScheduledJobs
-// takes FOR KEY SHARE on the same row before it reads the share, so a dispatch
-// and a default change cannot interleave: either the dispatch sees the new
-// default, or the change sees the dispatched job and is refused.
+// and CompleteJob take FOR KEY SHARE on the same row before they read the
+// profile, so neither a dispatch nor a job's end and metering can interleave
+// with a default change.
 func AddResourceProfile(ctx context.Context, db *DB, ownerID string, p ResourceProfileInput) error {
 	tx, err := db.Pool.Begin(ctx)
 	if err != nil {
@@ -75,7 +76,8 @@ func AddResourceProfile(ctx context.Context, db *DB, ownerID string, p ResourceP
 			`SELECT EXISTS (
 			     SELECT 1 FROM jobs
 			     WHERE node_id = $1
-			       AND status IN ('dispatched'::job_status, 'running'::job_status)
+			       AND status IN ('awaiting_confirmation'::job_status, 'scheduled'::job_status,
+			                      'dispatched'::job_status, 'running'::job_status)
 			 )`,
 			p.NodeID,
 		).Scan(&busy); err != nil {

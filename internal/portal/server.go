@@ -1764,7 +1764,7 @@ func (ps *PortalServer) handleAddProfile(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	case errors.Is(err, store.ErrNodeBusy):
-		http.Error(w, "This node has a job running. Change its default profile after the job ends.", http.StatusConflict)
+		http.Error(w, "This node has a job placed on it. Change its default profile after the job ends.", http.StatusConflict)
 		return
 	default:
 		http.Error(w, "internal error", http.StatusInternalServerError)

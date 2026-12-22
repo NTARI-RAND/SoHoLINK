@@ -122,12 +122,28 @@ func PollScheduledJobs(ctx context.Context, db *DB, nodeID string) ([]Dispatched
 // otherwise NULL. Returns the new status, or ErrJobNotRunning when the job
 // was not in 'running' status.
 func CompleteJob(ctx context.Context, db *DB, jobID string, exitCode *int, failureCause string, tmpfsExhausted bool) (string, error) {
+	// The status change and the metering run in one transaction that first
+	// takes FOR KEY SHARE on the job's node row. AddResourceProfile holds FOR
+	// UPDATE on that row while it changes the default profile, so the profile
+	// cannot change between the end of the job and the read that bills it.
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("complete job %s: begin: %w", jobID, err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
 	var workloadType string
 	var operatorJob bool
-	if err := db.Pool.QueryRow(ctx,
-		`SELECT workload_type::text, operator_id IS NOT NULL FROM jobs WHERE id = $1`, jobID,
-	).Scan(&workloadType, &operatorJob); err != nil {
+	var nodeID *string
+	if err := tx.QueryRow(ctx,
+		`SELECT workload_type::text, operator_id IS NOT NULL, node_id::text FROM jobs WHERE id = $1`, jobID,
+	).Scan(&workloadType, &operatorJob, &nodeID); err != nil {
 		return "", fmt.Errorf("complete job %s: read workload type: %w", jobID, err)
+	}
+	if nodeID != nil {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM nodes WHERE id = $1 FOR KEY SHARE`, *nodeID); err != nil {
+			return "", fmt.Errorf("complete job %s: lock node: %w", jobID, err)
+		}
 	}
 
 	cause := failureCause
@@ -166,7 +182,7 @@ func CompleteJob(ctx context.Context, db *DB, jobID string, exitCode *int, failu
 		awaitingPickupAt = &t
 	}
 
-	tag, err := db.Pool.Exec(ctx,
+	tag, err := tx.Exec(ctx,
 		`UPDATE jobs SET status = $4::job_status, completed_at = $5, awaiting_pickup_at = $6, updated_at = NOW(),
 			exit_code = $2, failure_cause = NULLIF($3, '')
 		 WHERE id = $1 AND status = 'running'::job_status`,
@@ -180,9 +196,23 @@ func CompleteJob(ctx context.Context, db *DB, jobID string, exitCode *int, failu
 	}
 
 	if shouldMeter {
-		if err := ComputeMetering(ctx, db, jobID); err != nil {
-			log.Printf("ComputeMetering job=%s error=%v", jobID, err)
+		// A savepoint keeps the old behavior: a metering error is logged, and
+		// the job's new status is still saved.
+		mtx, err := tx.Begin(ctx)
+		if err != nil {
+			return "", fmt.Errorf("complete job %s: savepoint: %w", jobID, err)
 		}
+		if err := computeMetering(ctx, mtx, jobID); err != nil {
+			log.Printf("ComputeMetering job=%s error=%v", jobID, err)
+			if rbErr := mtx.Rollback(ctx); rbErr != nil {
+				return "", fmt.Errorf("complete job %s: roll back metering: %w", jobID, rbErr)
+			}
+		} else if err := mtx.Commit(ctx); err != nil {
+			return "", fmt.Errorf("complete job %s: release savepoint: %w", jobID, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("complete job %s: commit: %w", jobID, err)
 	}
 	return newStatus, nil
 }

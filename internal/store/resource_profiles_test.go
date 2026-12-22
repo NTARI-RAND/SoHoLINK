@@ -70,14 +70,14 @@ func newDefault(nodeID string, ramPct int) store.ResourceProfileInput {
 	}
 }
 
-// While a job is dispatched or running, the owner cannot change the default
-// profile, because the job was held to the share it sets and will be billed
-// for the share it sets.
-func TestAddResourceProfile_DefaultLockedWhileJobDispatchedOrRunning(t *testing.T) {
+// While a job is placed on the node and not finished, the owner cannot change
+// the default profile: it sets the job's share and price terms, which the job
+// is held to at dispatch and billed for at completion.
+func TestAddResourceProfile_DefaultLockedWhileJobPlaced(t *testing.T) {
 	db := connectTestDB(t)
 	ctx := context.Background()
 
-	for _, status := range []string{"dispatched", "running"} {
+	for _, status := range []string{"scheduled", "dispatched", "running"} {
 		t.Run(status, func(t *testing.T) {
 			owner, node := seedShareLockNode(t, db, "sharelock_"+status)
 			job := seedShareLockJob(t, db, owner, node, status)
@@ -111,24 +111,52 @@ func TestAddResourceProfile_DefaultLockedWhileJobDispatchedOrRunning(t *testing.
 	}
 }
 
-// A scheduled job has not been sent its share yet, so the default may change:
-// the dispatch then reads the new share, and metering bills the same one.
-func TestAddResourceProfile_DefaultChangesWhileJobOnlyScheduled(t *testing.T) {
+// A job on another node does not lock this node's profile.
+func TestAddResourceProfile_OtherNodesJobDoesNotLock(t *testing.T) {
 	db := connectTestDB(t)
 	ctx := context.Background()
-	owner, node := seedShareLockNode(t, db, "sharelock_scheduled")
-	seedShareLockJob(t, db, owner, node, "scheduled")
+	owner, node := seedShareLockNode(t, db, "sharelock_mine")
+	otherOwner, otherNode := seedShareLockNode(t, db, "sharelock_other")
+	seedShareLockJob(t, db, otherOwner, otherNode, "running")
 
 	if err := store.AddResourceProfile(ctx, db, owner, newDefault(node, 75)); err != nil {
-		t.Fatalf("new default with a scheduled job: %v", err)
+		t.Fatalf("new default while only another node has a job: %v", err)
 	}
-	jobs, err := store.PollScheduledJobs(ctx, db, node)
-	if err != nil {
-		t.Fatalf("PollScheduledJobs: %v", err)
+	if pct, n := defaultRAMPct(t, db, node); pct != 75 || n != 1 {
+		t.Errorf("default = %d%% (%d defaults), want 75%% only", pct, n)
 	}
-	// 75% of 8192 MB = 6144 MB on offer; the job asks for 2048.
-	if len(jobs) != 1 || jobs[0].RAMMB != 2048 {
-		t.Fatalf("polled %+v, want one job with 2048 MB", jobs)
+}
+
+// CompleteJob ends the job and bills it in one transaction under the node
+// lock, and still bills the share the job was held to.
+func TestCompleteJob_BillsTheHeldShare(t *testing.T) {
+	db := connectTestDB(t)
+	ctx := context.Background()
+	owner, node := seedShareLockNode(t, db, "sharelock_complete")
+	job := seedShareLockJob(t, db, owner, node, "running")
+	if _, err := db.Pool.Exec(ctx,
+		`UPDATE jobs SET started_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, job,
+	); err != nil {
+		t.Fatalf("set started_at: %v", err)
+	}
+	zero := 0
+	status, err := store.CompleteJob(ctx, db, job, &zero, "", false)
+	if err != nil || status != "completed" {
+		t.Fatalf("CompleteJob = %q, %v; want completed, nil", status, err)
+	}
+	var coreHours, ramGBHours float64
+	if err := db.Pool.QueryRow(ctx,
+		`SELECT cpu_core_hours, ram_gb_hours FROM job_metering WHERE job_id = $1`, job,
+	).Scan(&coreHours, &ramGBHours); err != nil {
+		t.Fatalf("read metering: %v", err)
+	}
+	// The job asked for 2 cores and 2048 MB; the node offers 4 and 4096.
+	if coreHours < 1.99 || coreHours > 2.01 || ramGBHours < 1.99 || ramGBHours > 2.01 {
+		t.Errorf("billed %.3f core-hours and %.3f GB-hours, want 2 and 2", coreHours, ramGBHours)
+	}
+	// The job is finished, so the default can change now.
+	if err := store.AddResourceProfile(ctx, db, owner, newDefault(node, 90)); err != nil {
+		t.Errorf("new default after the job ended: %v", err)
 	}
 }
 
@@ -157,6 +185,9 @@ func TestLoadRegistryNode(t *testing.T) {
 	db := connectTestDB(t)
 	ctx := context.Background()
 	owner, node := seedShareLockNode(t, db, "regload")
+	if _, err := db.Pool.Exec(ctx, `UPDATE nodes SET opt_out_storage = TRUE WHERE id = $1`, node); err != nil {
+		t.Fatalf("set opt-out: %v", err)
+	}
 	for _, s := range []string{"scheduled", "dispatched", "running", "completed", "failed"} {
 		seedShareLockJob(t, db, owner, node, s)
 	}
@@ -173,6 +204,10 @@ func TestLoadRegistryNode(t *testing.T) {
 	}
 	if len(rec.HardwareProfile) == 0 {
 		t.Error("HardwareProfile is empty")
+	}
+	if !rec.OptOutStorage || rec.OptOutCompute || rec.OptOutPrinting {
+		t.Errorf("opt-outs = compute %v, storage %v, printing %v; want storage only",
+			rec.OptOutCompute, rec.OptOutStorage, rec.OptOutPrinting)
 	}
 
 	if _, err := store.LoadRegistryNode(ctx, db, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, store.ErrNodeNotFound) {

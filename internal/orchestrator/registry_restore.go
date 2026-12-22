@@ -19,11 +19,11 @@ import (
 // the request comes from this node (the SPIFFE ID check in the heartbeat
 // handler): RestoreNode trusts the node ID it is given.
 //
-// The restored entry has the stored hardware, owner, class and place, and an
-// in-flight count rebuilt from the jobs table. Opt-out and load state start
-// empty and are filled by the heartbeat that called RestoreNode, as for a
-// fresh registration. A node stored as draining stays draining; any other
-// node is online, since it is heartbeating now.
+// The restored entry has the stored hardware, owner, class, place and
+// opt-outs, and an in-flight count rebuilt from the jobs table, so it is never
+// matchable for work its owner opted out of. Load state starts empty and is
+// filled by the heartbeat that called RestoreNode. A node stored as draining
+// stays draining; any other node is online, since it is heartbeating now.
 func RestoreNode(ctx context.Context, db *store.DB, registry *NodeRegistry, nodeID string) (bool, error) {
 	rec, err := store.LoadRegistryNode(ctx, db, nodeID)
 	if errors.Is(err, store.ErrNodeNotFound) {
@@ -56,6 +56,11 @@ func RestoreNode(ctx context.Context, db *store.DB, registry *NodeRegistry, node
 		LastHeartbeat:   time.Now(),
 		Status:          status,
 		InFlight:        rec.InFlight,
+
+		OptOutCompute:     rec.OptOutCompute,
+		OptOutStorage:     rec.OptOutStorage,
+		OptOutPrinting:    rec.OptOutPrinting,
+		HasEnabledPrinter: rec.HasEnabledPrinter,
 	})
 	if !added {
 		// Registered meanwhile: count this call as its heartbeat.
