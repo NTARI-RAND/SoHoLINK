@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"path/filepath"
 
 	"golang.org/x/sys/windows/svc"
 )
@@ -41,6 +42,15 @@ func (s *agentService) Execute(_ []string, req <-chan svc.ChangeRequest, status 
 // runAsService starts the Windows service control loop. It calls runMain
 // with a cancellable context so Stop/Shutdown signals propagate cleanly.
 func runAsService() error {
+	// A service has no console, so the agent's messages, including why it
+	// stops (for example a missing setting), go to a log file next to
+	// agent.conf. If the file cannot be opened, the old behavior stays.
+	logPath := filepath.Join(serviceLogDir(), "agent.log")
+	if w, err := newRotatingLog(logPath, 10<<20); err == nil {
+		slog.SetDefault(slog.New(slog.NewJSONHandler(w, nil)))
+	}
+	slog.Info("agent service starting", "log", logPath)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		runMain(ctx)

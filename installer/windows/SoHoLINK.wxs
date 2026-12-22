@@ -112,22 +112,26 @@
           Remove="uninstall" />
       </Component>
 
-      <!-- Write environment variables to the service registry key so the
-           agent process sees them regardless of user session. -->
+      <!-- The agent service's settings. Windows gives a service the environment
+           in one multi-string value named Environment on the service's own key
+           (one NAME=value per line). It ignores a subkey with that name, which is
+           where these settings used to go, so the agent started with none of
+           them and stopped at once ("AGENT_CONTROL_PLANE_ADDR is not set").
+           Any local user can read this key, so the one-time registration
+           token is readable here until the agent has claimed its node. -->
       <Component Id="ServiceEnvVars">
-        <RegistryKey Root="HKLM"
-                     Key="SYSTEM\CurrentControlSet\Services\SoHoLINKAgent\Environment">
-          <RegistryValue Type="string" Name="AGENT_REGISTER_TOKEN"
-                         Value="[AGENT_REGISTER_TOKEN]" KeyPath="yes" />
-          <RegistryValue Type="string" Name="AGENT_COUNTRY_CODE"
-                         Value="[AGENT_COUNTRY_CODE]" />
-          <RegistryValue Type="string" Name="AGENT_CONTROL_PLANE_ADDR"
-                         Value="[AGENT_CONTROL_PLANE_ADDR]" />
-          <RegistryValue Type="string" Name="SPIFFE_ENDPOINT_SOCKET"
-                         Value="[SPIFFE_ENDPOINT_SOCKET]" />
-          <RegistryValue Type="string" Name="AGENT_NODE_CLASS"
-                         Value="[AGENT_NODE_CLASS]" />
-        </RegistryKey>
+        <RegistryValue Root="HKLM"
+                       Key="SYSTEM\CurrentControlSet\Services\SoHoLINKAgent"
+                       Name="Environment"
+                       Type="multiString"
+                       Action="write"
+                       KeyPath="yes">
+          <MultiStringValue Value="AGENT_CONTROL_PLANE_ADDR=[AGENT_CONTROL_PLANE_ADDR]" />
+          <MultiStringValue Value="SPIFFE_ENDPOINT_SOCKET=[SPIFFE_ENDPOINT_SOCKET]" />
+          <MultiStringValue Value="AGENT_REGISTER_TOKEN=[AGENT_REGISTER_TOKEN]" />
+          <MultiStringValue Value="AGENT_COUNTRY_CODE=[AGENT_COUNTRY_CODE]" />
+          <MultiStringValue Value="AGENT_NODE_CLASS=[AGENT_NODE_CLASS]" />
+        </RegistryValue>
       </Component>
 
     </ComponentGroup>
