@@ -114,6 +114,19 @@ func (r *NodeRegistry) Register(entry NodeEntry) {
 	r.nodes[entry.NodeID] = entry
 }
 
+// RegisterIfAbsent adds entry unless the node is already registered, and
+// reports whether it added it. RestoreNode uses it so that a restore from the
+// stored record never overwrites a registration that happened meanwhile.
+func (r *NodeRegistry) RegisterIfAbsent(entry NodeEntry) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.nodes[entry.NodeID]; ok {
+		return false
+	}
+	r.nodes[entry.NodeID] = entry
+	return true
+}
+
 // Heartbeat updates the lastHeartbeat timestamp for a node.
 // Returns an error if the node is not registered.
 func (r *NodeRegistry) Heartbeat(nodeID string) error {

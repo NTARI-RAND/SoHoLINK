@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // jobShareSQL is a job's share of its node: the cores and memory the job asked
@@ -33,7 +34,19 @@ const jobShareSQL = `
 //
 // It is idempotent — calling it twice for the same job is safe. Returns nil if the job is not found or not yet
 // completed (started_at / completed_at not set).
+// meteringQuerier is what metering needs from the database: the pool, or a
+// transaction (CompleteJob meters inside the transaction that ends the job).
+type meteringQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
 func ComputeMetering(ctx context.Context, db *DB, jobID string) error {
+	return computeMetering(ctx, db.Pool, jobID)
+}
+
+func computeMetering(ctx context.Context, q meteringQuerier, jobID string) error {
 	var (
 		startedAt, completedAt time.Time
 		cpuEnabled             bool
@@ -43,7 +56,7 @@ func ComputeMetering(ctx context.Context, db *DB, jobID string) error {
 		priceMultiplier        float64
 	)
 
-	err := db.Pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT j.started_at, j.completed_at,
 		       COALESCE(rp.cpu_enabled, true),
 		       COALESCE(rp.storage_gb, 0),
@@ -78,7 +91,7 @@ func ComputeMetering(ctx context.Context, db *DB, jobID string) error {
 	storageGBMonths := float64(storageGB) / 730.0 * durationHours
 
 	// Fetch current platform rates.
-	rateRows, err := db.Pool.Query(ctx, `
+	rateRows, err := q.Query(ctx, `
 		SELECT resource_type, base_rate, contributor_share
 		FROM resource_pricing
 		WHERE (effective_until IS NULL OR effective_until > NOW())
@@ -115,7 +128,7 @@ func ComputeMetering(ctx context.Context, db *DB, jobID string) error {
 	contributorEarnedCents := int64(math.Round(float64(consumerPaidCents) * contributorShare))
 	platformFeeCents := consumerPaidCents - contributorEarnedCents
 
-	_, err = db.Pool.Exec(ctx, `
+	_, err = q.Exec(ctx, `
 		INSERT INTO job_metering
 		    (job_id, cpu_core_hours, ram_gb_hours, storage_gb_months,
 		     consumer_paid_cents, contributor_earned_cents, platform_fee_cents)

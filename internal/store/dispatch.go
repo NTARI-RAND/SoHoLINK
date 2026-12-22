@@ -38,8 +38,24 @@ type DispatchedJob struct {
 // them scheduled → dispatched (the agent's claim; see B5/TODO 24). Both the
 // SELECT and the UPDATE carry the C5 self-print predicate: print jobs whose
 // consumer owns the polling node are never dispatched to it.
+//
+// The read of the share and the flip run in one transaction that first takes
+// FOR KEY SHARE on the node row. AddResourceProfile holds FOR UPDATE on that
+// row while it changes the node's default profile, so a dispatch never reads a
+// share that is about to change under a dispatched job. FOR KEY SHARE does not
+// block heartbeats, which update other columns of the row.
 func PollScheduledJobs(ctx context.Context, db *DB, nodeID string) ([]DispatchedJob, error) {
-	rows, err := db.Pool.Query(ctx,
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("poll scheduled jobs: begin: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM nodes WHERE id = $1 FOR KEY SHARE`, nodeID); err != nil {
+		return nil, fmt.Errorf("poll scheduled jobs: lock node: %w", err)
+	}
+
+	rows, err := tx.Query(ctx,
 		`SELECT j.id, COALESCE(j.job_token, ''), COALESCE(j.container_image, ''), COALESCE(j.printer_id, ''),
 		        j.workload_type::text, share.cores, share.ram_mb
 		 FROM jobs j
@@ -57,24 +73,25 @@ func PollScheduledJobs(ctx context.Context, db *DB, nodeID string) ([]Dispatched
 	if err != nil {
 		return nil, fmt.Errorf("poll scheduled jobs: query: %w", err)
 	}
-	defer rows.Close()
 
 	jobs := []DispatchedJob{}
 	var jobIDs []string
 	for rows.Next() {
 		var j DispatchedJob
 		if err := rows.Scan(&j.JobID, &j.JobToken, &j.Image, &j.PrinterID, &j.WorkloadType, &j.CPUCores, &j.RAMMB); err != nil {
+			rows.Close()
 			return nil, fmt.Errorf("poll scheduled jobs: scan: %w", err)
 		}
 		jobs = append(jobs, j)
 		jobIDs = append(jobIDs, j.JobID)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("poll scheduled jobs: rows: %w", err)
 	}
 
 	if len(jobIDs) > 0 {
-		_, err = db.Pool.Exec(ctx,
+		_, err = tx.Exec(ctx,
 			`UPDATE jobs SET status = 'dispatched'::job_status, updated_at = NOW()
 			 WHERE id = ANY($1) AND status = 'scheduled'::job_status
 			 AND NOT (
@@ -86,6 +103,9 @@ func PollScheduledJobs(ctx context.Context, db *DB, nodeID string) ([]Dispatched
 		if err != nil {
 			return nil, fmt.Errorf("poll scheduled jobs: dispatch flip: %w", err)
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("poll scheduled jobs: commit: %w", err)
 	}
 	return jobs, nil
 }
@@ -102,12 +122,28 @@ func PollScheduledJobs(ctx context.Context, db *DB, nodeID string) ([]Dispatched
 // otherwise NULL. Returns the new status, or ErrJobNotRunning when the job
 // was not in 'running' status.
 func CompleteJob(ctx context.Context, db *DB, jobID string, exitCode *int, failureCause string, tmpfsExhausted bool) (string, error) {
+	// The status change and the metering run in one transaction that first
+	// takes FOR KEY SHARE on the job's node row. AddResourceProfile holds FOR
+	// UPDATE on that row while it changes the default profile, so the profile
+	// cannot change between the end of the job and the read that bills it.
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("complete job %s: begin: %w", jobID, err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
 	var workloadType string
 	var operatorJob bool
-	if err := db.Pool.QueryRow(ctx,
-		`SELECT workload_type::text, operator_id IS NOT NULL FROM jobs WHERE id = $1`, jobID,
-	).Scan(&workloadType, &operatorJob); err != nil {
+	var nodeID *string
+	if err := tx.QueryRow(ctx,
+		`SELECT workload_type::text, operator_id IS NOT NULL, node_id::text FROM jobs WHERE id = $1`, jobID,
+	).Scan(&workloadType, &operatorJob, &nodeID); err != nil {
 		return "", fmt.Errorf("complete job %s: read workload type: %w", jobID, err)
+	}
+	if nodeID != nil {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM nodes WHERE id = $1 FOR KEY SHARE`, *nodeID); err != nil {
+			return "", fmt.Errorf("complete job %s: lock node: %w", jobID, err)
+		}
 	}
 
 	cause := failureCause
@@ -146,7 +182,7 @@ func CompleteJob(ctx context.Context, db *DB, jobID string, exitCode *int, failu
 		awaitingPickupAt = &t
 	}
 
-	tag, err := db.Pool.Exec(ctx,
+	tag, err := tx.Exec(ctx,
 		`UPDATE jobs SET status = $4::job_status, completed_at = $5, awaiting_pickup_at = $6, updated_at = NOW(),
 			exit_code = $2, failure_cause = NULLIF($3, '')
 		 WHERE id = $1 AND status = 'running'::job_status`,
@@ -160,9 +196,23 @@ func CompleteJob(ctx context.Context, db *DB, jobID string, exitCode *int, failu
 	}
 
 	if shouldMeter {
-		if err := ComputeMetering(ctx, db, jobID); err != nil {
-			log.Printf("ComputeMetering job=%s error=%v", jobID, err)
+		// A savepoint keeps the old behavior: a metering error is logged, and
+		// the job's new status is still saved.
+		mtx, err := tx.Begin(ctx)
+		if err != nil {
+			return "", fmt.Errorf("complete job %s: savepoint: %w", jobID, err)
 		}
+		if err := computeMetering(ctx, mtx, jobID); err != nil {
+			log.Printf("ComputeMetering job=%s error=%v", jobID, err)
+			if rbErr := mtx.Rollback(ctx); rbErr != nil {
+				return "", fmt.Errorf("complete job %s: roll back metering: %w", jobID, rbErr)
+			}
+		} else if err := mtx.Commit(ctx); err != nil {
+			return "", fmt.Errorf("complete job %s: release savepoint: %w", jobID, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("complete job %s: commit: %w", jobID, err)
 	}
 	return newStatus, nil
 }

@@ -440,8 +440,21 @@ func handleHeartbeat(db *store.DB, registry *orchestrator.NodeRegistry) http.Han
 		}
 
 		if err := registry.Heartbeat(req.NodeID); err != nil {
-			writeError(w, http.StatusNotFound, "node not found in registry")
-			return
+			// The registry lives in memory, so an orchestrator restart empties
+			// it, and the agent does not register again on its own. The SPIFFE
+			// check above proves the caller is this node, so put the node back
+			// from its stored record and accept the heartbeat.
+			restored, rerr := orchestrator.RestoreNode(r.Context(), db, registry, req.NodeID)
+			if rerr != nil {
+				slog.Error("restore node to registry failed", "node_id", req.NodeID, "err", rerr)
+				writeError(w, http.StatusInternalServerError, "database error")
+				return
+			}
+			if !restored {
+				writeError(w, http.StatusNotFound, "node not found in registry")
+				return
+			}
+			slog.Info("node restored to registry from its stored record", "node_id", req.NodeID)
 		}
 
 		if err := store.RecordNodeHeartbeat(r.Context(), db, req.NodeID); err != nil {
