@@ -35,7 +35,7 @@
 
     <!-- ── Properties ─────────────────────────────────────────────── -->
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
-    <Property Id="AGENT_REGISTER_TOKEN" Secure="yes" />
+    <Property Id="AGENT_REGISTER_TOKEN" Secure="yes" Hidden="yes" />
     <Property Id="AGENT_COUNTRY_CODE" Value="US" Secure="yes" />
     <Property Id="AGENT_CONTROL_PLANE_ADDR" Value="https://api.soholink.org" Secure="yes" />
     <Property Id="SPIFFE_ENDPOINT_SOCKET" Value="npipe:spire-agent" Secure="yes" />
@@ -117,8 +117,10 @@
            (one NAME=value per line). It ignores a subkey with that name, which is
            where these settings used to go, so the agent started with none of
            them and stopped at once ("AGENT_CONTROL_PLANE_ADDR is not set").
-           Any local user can read this key, so the one-time registration
-           token is readable here until the agent has claimed its node. -->
+           Any local user can read this key. The agent service removes the
+           one-time registration token from this value once it has claimed
+           its node. (AGENT_REGISTER_TOKEN is Hidden, so it stays out of MSI
+           logs.) -->
       <Component Id="ServiceEnvVars">
         <RegistryValue Root="HKLM"
                        Key="SYSTEM\CurrentControlSet\Services\SoHoLINKAgent"
@@ -132,6 +134,18 @@
           <MultiStringValue Value="AGENT_COUNTRY_CODE=[AGENT_COUNTRY_CODE]" />
           <MultiStringValue Value="AGENT_NODE_CLASS=[AGENT_NODE_CLASS]" />
         </RegistryValue>
+      </Component>
+
+      <!-- The agent service writes its messages to the Windows Event Log
+           (Application log, source SoHoLINKAgent). EventCreate.exe is the
+           message file, so each event shows the agent's own text. -->
+      <Component Id="EventLogSource">
+        <RegistryKey Root="HKLM"
+                     Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\SoHoLINKAgent">
+          <RegistryValue Name="EventMessageFile" Type="expandable"
+                         Value="%SystemRoot%\System32\EventCreate.exe" KeyPath="yes" />
+          <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
+        </RegistryKey>
       </Component>
 
     </ComponentGroup>

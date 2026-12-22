@@ -1,21 +1,23 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
+	"log/slog"
 	"strings"
-	"sync"
 )
 
 // serviceEnvKeys are the agent settings that `--install` copies from the
-// installing shell into the Windows service. The first five are the ones the
-// MSI writes (installer/windows/SoHoLINK.wxs, component ServiceEnvVars).
-// AGENT_TOKEN_SECRET is left out on purpose: any local user can read a
-// service's registry key, and that secret belongs in agent.conf.
+// installing shell into the Windows service's Environment value.
+//
+// Any local user can read a service's registry key, so no secret is copied:
+// not AGENT_TOKEN_SECRET (it belongs in agent.conf), and not
+// AGENT_REGISTER_TOKEN. A service installed with --install therefore needs an
+// agent.conf already: claim the node first by running the agent once in an
+// elevated console with AGENT_REGISTER_TOKEN set, then run --install. The MSI
+// does write the token for the first claim, and the service removes it once
+// the node is claimed (afterClaim).
 var serviceEnvKeys = []string{
 	"AGENT_CONTROL_PLANE_ADDR",
 	"SPIFFE_ENDPOINT_SOCKET",
-	"AGENT_REGISTER_TOKEN",
 	"AGENT_COUNTRY_CODE",
 	"AGENT_NODE_CLASS",
 	"AGENT_PROVIDER_ID",
@@ -53,64 +55,44 @@ func mergeServiceEnvironment(existing []string, getenv func(string) string) []st
 	return out
 }
 
-// serviceLogDir is where the agent service writes agent.log: the data folder
-// the MSI creates, next to agent.conf.
-func serviceLogDir() string {
-	if dir := os.Getenv("PROGRAMDATA"); dir != "" {
-		return filepath.Join(dir, "SoHoLINK")
-	}
-	return "."
-}
+// afterClaim runs once, after the node is claimed and agent.conf is saved.
+// The Windows service sets it to remove the one-time registration token from
+// the service's Environment value, which any local user can read.
+var afterClaim = func() {}
 
-// rotatingLog is an append-only log file that moves itself to path+".1"
-// (replacing an older one) before a write would take it past max bytes, so it
-// keeps at most about twice max on disk. A Windows service has no console, so
-// without a file the agent's messages, including why it stopped, are lost.
-type rotatingLog struct {
-	mu   sync.Mutex
-	path string
-	max  int64
-	f    *os.File
-	size int64
-}
-
-func newRotatingLog(path string, max int64) (*rotatingLog, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	l := &rotatingLog{path: path, max: max}
-	if err := l.open(); err != nil {
-		return nil, err
-	}
-	return l, nil
-}
-
-func (l *rotatingLog) open() error {
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return err
-	}
-	l.f, l.size = f, st.Size()
-	return nil
-}
-
-func (l *rotatingLog) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.size > 0 && l.size+int64(len(p)) > l.max {
-		l.f.Close()
-		_ = os.Remove(l.path + ".1") // Windows cannot rename over a file
-		_ = os.Rename(l.path, l.path+".1")
-		if err := l.open(); err != nil {
-			return 0, err
+// withoutSetting returns lines without the NAME=value line for name, and
+// whether there was one.
+func withoutSetting(lines []string, name string) ([]string, bool) {
+	out := make([]string, 0, len(lines))
+	removed := false
+	for _, line := range lines {
+		if n, _, _ := strings.Cut(line, "="); n == name {
+			removed = true
+			continue
 		}
+		out = append(out, line)
 	}
-	n, err := l.f.Write(p)
-	l.size += int64(n)
-	return n, err
+	return out, removed
+}
+
+// dropTime leaves the time out of a log record. The Windows Event Log
+// stamps each event with its own time.
+func dropTime(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) == 0 && a.Key == slog.TimeKey {
+		return slog.Attr{}
+	}
+	return a
+}
+
+// eventKind is the Windows Event Log kind for one record from a slog text
+// handler that uses dropTime: "error", "warning" or "info".
+func eventKind(record string) string {
+	switch {
+	case strings.HasPrefix(record, "level=ERROR"):
+		return "error"
+	case strings.HasPrefix(record, "level=WARN"):
+		return "warning"
+	default:
+		return "info"
+	}
 }

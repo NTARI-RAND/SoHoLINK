@@ -5,13 +5,19 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
 )
+
+// serviceKeyPath is the service's key under HKLM, which holds its
+// Environment value.
+const serviceKeyPath = `SYSTEM\CurrentControlSet\Services\` + serviceName
 
 // installService registers the agent binary as a Windows service set to
 // auto-start, run with --service as the MSI does, and copies the agent
@@ -51,7 +57,7 @@ func installService() error {
 		if err := s.UpdateConfig(cfg); err != nil {
 			return fmt.Errorf("install service: update config: %w", err)
 		}
-		return writeServiceEnvironment()
+		return finishInstall()
 	}
 
 	s, err = m.CreateService(serviceName, exePath, mgr.Config{
@@ -63,7 +69,61 @@ func installService() error {
 		return fmt.Errorf("install service: create: %w", err)
 	}
 	defer s.Close()
-	return writeServiceEnvironment()
+	return finishInstall()
+}
+
+// finishInstall writes the service's settings and registers its Event Log
+// source, as the MSI does.
+func finishInstall() error {
+	if err := writeServiceEnvironment(); err != nil {
+		return err
+	}
+	return installEventSource()
+}
+
+// installEventSource registers the SoHoLINKAgent source in the Application
+// log, with EventCreate.exe as its message file, unless the MSI or an
+// earlier --install already did.
+func installEventSource() error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`SYSTEM\CurrentControlSet\Services\EventLog\Application\`+serviceName, registry.QUERY_VALUE)
+	if err == nil {
+		k.Close()
+		return nil
+	}
+	if err := eventlog.InstallAsEventCreate(serviceName, eventlog.Error|eventlog.Warning|eventlog.Info); err != nil {
+		return fmt.Errorf("install service: register event source: %w", err)
+	}
+	return nil
+}
+
+// dropRegisterToken removes the one-time registration token from the
+// service's Environment value once the node is claimed. Any local user can
+// read the service's key, and the token is no longer needed. A failure is
+// logged and is not fatal: the token is already used.
+func dropRegisterToken() {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, serviceKeyPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		slog.Warn("remove registration token from service settings", "err", err)
+		return
+	}
+	defer k.Close()
+	lines, _, err := k.GetStringsValue("Environment")
+	if err != nil {
+		if !errors.Is(err, registry.ErrNotExist) {
+			slog.Warn("remove registration token from service settings", "err", err)
+		}
+		return
+	}
+	kept, removed := withoutSetting(lines, "AGENT_REGISTER_TOKEN")
+	if !removed {
+		return
+	}
+	if err := k.SetStringsValue("Environment", kept); err != nil {
+		slog.Warn("remove registration token from service settings", "err", err)
+		return
+	}
+	slog.Info("registration token removed from the service settings")
 }
 
 // writeServiceEnvironment copies the agent settings that are set in this
@@ -71,8 +131,7 @@ func installService() error {
 // value on the service's own key, the one place Windows reads a service's
 // environment from. Settings already there and not set in this shell stay.
 func writeServiceEnvironment() error {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
-		`SYSTEM\CurrentControlSet\Services\`+serviceName, registry.QUERY_VALUE|registry.SET_VALUE)
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, serviceKeyPath, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		return fmt.Errorf("install service: open service key: %w", err)
 	}
@@ -111,5 +170,6 @@ func removeService() error {
 	if err := s.Delete(); err != nil {
 		return fmt.Errorf("remove service: delete: %w", err)
 	}
+	_ = eventlog.Remove(serviceName) // not there if never installed
 	return nil
 }

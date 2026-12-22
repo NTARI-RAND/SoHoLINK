@@ -1,8 +1,8 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
+	"bytes"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,6 +13,7 @@ func TestMergeServiceEnvironment(t *testing.T) {
 		"AGENT_CONTROL_PLANE_ADDR": "https://api.example",
 		"AGENT_NODE_CLASS":         "B",
 		"AGENT_TOKEN_SECRET":       "never-copied",
+		"AGENT_REGISTER_TOKEN":     "never-copied-either",
 	}
 	getenv := func(k string) string { return env[k] }
 
@@ -33,34 +34,52 @@ func TestMergeServiceEnvironment(t *testing.T) {
 		}
 	})
 
-	t.Run("secret never copied", func(t *testing.T) {
+	t.Run("secrets never copied", func(t *testing.T) {
 		for _, line := range mergeServiceEnvironment(nil, getenv) {
-			if strings.HasPrefix(line, "AGENT_TOKEN_SECRET=") {
-				t.Errorf("AGENT_TOKEN_SECRET copied into the service environment: %q", line)
+			if strings.HasPrefix(line, "AGENT_TOKEN_SECRET=") || strings.HasPrefix(line, "AGENT_REGISTER_TOKEN=") {
+				t.Errorf("secret copied into the service environment: %q", line)
 			}
 		}
 	})
 }
 
-func TestRotatingLog(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "logs", "agent.log")
-	l, err := newRotatingLog(path, 10)
-	if err != nil {
-		t.Fatalf("newRotatingLog: %v", err)
+func TestWithoutSetting(t *testing.T) {
+	lines := []string{"AGENT_NODE_CLASS=C", "AGENT_REGISTER_TOKEN=abc", "AGENT_REGISTER_TOKEN_OLD=x"}
+	got, removed := withoutSetting(lines, "AGENT_REGISTER_TOKEN")
+	want := []string{"AGENT_NODE_CLASS=C", "AGENT_REGISTER_TOKEN_OLD=x"}
+	if !removed || !reflect.DeepEqual(got, want) {
+		t.Errorf("got %q, %v; want %q, true", got, removed, want)
 	}
-	for _, s := range []string{"aaaaaa", "bbbbbb", "cccccc"} {
-		if _, err := l.Write([]byte(s)); err != nil {
-			t.Fatalf("Write: %v", err)
+	if _, removed := withoutSetting(want, "AGENT_REGISTER_TOKEN"); removed {
+		t.Error("removed = true with no token line")
+	}
+}
+
+// TestEventKind checks the kind against real records from the text handler
+// the service uses, so a change in slog's format shows up here.
+func TestEventKind(t *testing.T) {
+	var buf bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{ReplaceAttr: dropTime}))
+	cases := []struct {
+		log  func(string, ...any)
+		want string
+	}{
+		{l.Error, "error"},
+		{l.Warn, "warning"},
+		{l.Info, "info"},
+	}
+	for _, c := range cases {
+		buf.Reset()
+		c.log("required environment variable X is not set", "k", "v")
+		rec := buf.String()
+		if strings.Contains(rec, "time=") {
+			t.Errorf("record keeps the time: %q", rec)
+		}
+		if got := eventKind(rec); got != c.want {
+			t.Errorf("eventKind(%q) = %q, want %q", rec, got, c.want)
 		}
 	}
-	l.f.Close()
-
-	cur, err := os.ReadFile(path)
-	if err != nil || string(cur) != "cccccc" {
-		t.Errorf("agent.log = %q, %v; want the newest write only", cur, err)
-	}
-	old, err := os.ReadFile(path + ".1")
-	if err != nil || string(old) != "bbbbbb" {
-		t.Errorf("agent.log.1 = %q, %v; want the previous file", old, err)
+	if got := eventKind("plain text"); got != "info" {
+		t.Errorf("eventKind(plain text) = %q, want info", got)
 	}
 }

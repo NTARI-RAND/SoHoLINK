@@ -4,13 +4,53 @@ package main
 
 import (
 	"context"
+	"log"
 	"log/slog"
-	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
 )
 
 const serviceName = "SoHoLINKAgent"
+
+// eventIDAgent is the event ID of every agent message. The event source uses
+// EventCreate.exe as its message file, which takes IDs 1 to 1000.
+const eventIDAgent = 1
+
+// maxEventText keeps one message inside the Event Log's limit for a string.
+const maxEventText = 31000
+
+// eventLogWriter sends each write (one log record) to the Windows Event Log.
+// kind is "error", "warning" or "info"; empty means take it from the record.
+type eventLogWriter struct {
+	el   *eventlog.Log
+	kind string
+}
+
+func (w eventLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimRight(string(p), "\r\n")
+	if len(msg) > maxEventText {
+		msg = msg[:maxEventText]
+	}
+	kind := w.kind
+	if kind == "" {
+		kind = eventKind(msg)
+	}
+	var err error
+	switch kind {
+	case "error":
+		err = w.el.Error(eventIDAgent, msg)
+	case "warning":
+		err = w.el.Warning(eventIDAgent, msg)
+	default:
+		err = w.el.Info(eventIDAgent, msg)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
 
 // agentService implements svc.Handler so the agent binary can run as a
 // Windows service. The Execute method bridges the service control manager
@@ -43,13 +83,20 @@ func (s *agentService) Execute(_ []string, req <-chan svc.ChangeRequest, status 
 // with a cancellable context so Stop/Shutdown signals propagate cleanly.
 func runAsService() error {
 	// A service has no console, so the agent's messages, including why it
-	// stops (for example a missing setting), go to a log file next to
-	// agent.conf. If the file cannot be opened, the old behavior stays.
-	logPath := filepath.Join(serviceLogDir(), "agent.log")
-	if w, err := newRotatingLog(logPath, 10<<20); err == nil {
-		slog.SetDefault(slog.New(slog.NewJSONHandler(w, nil)))
+	// stops (for example a missing setting), go to the Windows Event Log:
+	// the Application log, source SoHoLINKAgent. No file is opened, so there
+	// is no path another user could redirect. If the log cannot be opened,
+	// the old behavior stays.
+	if el, err := eventlog.Open(serviceName); err == nil {
+		defer el.Close()
+		slog.SetDefault(slog.New(slog.NewTextHandler(eventLogWriter{el: el},
+			&slog.HandlerOptions{ReplaceAttr: dropTime})))
+		// After slog.SetDefault, so it is not routed through slog at the
+		// info level. In the agent, the log package reports only failures.
+		log.SetOutput(eventLogWriter{el: el, kind: "error"})
 	}
-	slog.Info("agent service starting", "log", logPath)
+	afterClaim = dropRegisterToken
+	slog.Info("agent service starting")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
