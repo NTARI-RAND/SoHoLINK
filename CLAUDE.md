@@ -959,8 +959,10 @@ on their dashboard (`POST /node/token`). The Windows MSI wizard collects this to
 the agent binary calls `POST /nodes/claim` on first run (SPIFFE mTLS, validated against
 `node_registration_tokens`), receives its `node_id` + `token_secret`, and writes
 `%PROGRAMDATA%\SoHoLINK\agent.conf`. Subsequent starts load the conf and skip the
-claim step. `/nodes/register` is retained for programmatic use (seeding, CI) but
-requires `X-Register-Secret` header matching `CONTROL_PLANE_REGISTER_SECRET` env var.
+claim step. On every start, and after a hardware change, the agent calls
+`/nodes/register` with its own SPIFFE identity; that refreshes the hardware and printers
+of that node only. Creating a node through `/nodes/register` (seeding, CI) requires an
+`X-Register-Secret` header matching the `CONTROL_PLANE_REGISTER_SECRET` env var.
 
 **Node classes:**
 - Class A: SOHO servers — full Docker runtime, all workload types, ≥95% uptime
