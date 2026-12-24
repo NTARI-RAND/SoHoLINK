@@ -24,8 +24,9 @@ import (
 // yet") instead of a 500.
 //
 // degraded (SPIRE Workload API unreachable at startup, nil idSource) serves
-// 503 on the protected subtree while fees stay reachable — mirroring the
-// bespoke server's degraded posture.
+// 503 on the SPIFFE path while fees stay reachable — mirroring the bespoke
+// server's degraded posture. Operator transmissions (via gate) are still
+// served: they never depended on SPIRE.
 // gate, when non-nil, composes the transport authenticator for the node-side
 // /v0 subtree from its two ingredients: `bare` (the reference handler with NO
 // transport auth — node authenticity comes from each message's own signature,
@@ -51,8 +52,20 @@ func NewHandler(a *Adapter, idSource *identity.Source, degraded bool, gate func(
 		_ = json.NewEncoder(w).Encode(decl)
 	})
 
+	bare := httpjson.Handler(a)
 	if degraded {
-		top.Handle("/v0/", identity.UnavailableHandler())
+		// Without SPIRE, the SPIFFE path cannot authenticate anyone and
+		// serves 503. The operator path never needed SPIRE: each operator
+		// transmission is verified against the operator's registered keys,
+		// and each node message against the node's own key, exactly as the
+		// /operators/* routes already work in degraded mode (api.New). So
+		// with a gate, operator transmissions are still served; everything
+		// else gets the 503.
+		if gate != nil {
+			top.Handle("/v0/", gate(bare, identity.UnavailableHandler()))
+		} else {
+			top.Handle("/v0/", identity.UnavailableHandler())
+		}
 		return top
 	}
 	// idSource is non-nil in production (non-degraded is only reached with a
@@ -63,7 +76,6 @@ func NewHandler(a *Adapter, idSource *identity.Source, degraded bool, gate func(
 	if idSource != nil {
 		bundle = idSource.BundleSource()
 	}
-	bare := httpjson.Handler(a)
 	spiffeGated := identity.RequireSPIFFE(bundle, bindNodeID(bare))
 	if gate != nil {
 		top.Handle("/v0/", gate(bare, spiffeGated))
