@@ -1362,11 +1362,18 @@ func (ps *PortalServer) handleJobStatusStream(w http.ResponseWriter, r *http.Req
 			fmt.Fprintf(w, "data: {\"status\":%q,\"node_id\":%q}\n\n", status, nodeID)
 			flusher.Flush()
 
-			if status == "completed" || status == "failed" {
+			if jobStatusStreamDone(status) {
 				return
 			}
 		}
 	}
+}
+
+// jobStatusStreamDone reports whether a job has reached a terminal status, after
+// which the status stream sends no further changes. Print jobs end at delivered.
+// consumer_job_status.html closes its EventSource on the same statuses.
+func jobStatusStreamDone(status string) bool {
+	return status == "completed" || status == "failed" || status == "delivered"
 }
 
 func (ps *PortalServer) handleDisputeResolve(w http.ResponseWriter, r *http.Request) {
