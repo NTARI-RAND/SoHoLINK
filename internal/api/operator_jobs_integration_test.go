@@ -222,6 +222,25 @@ func TestOperatorJob_EndToEnd(t *testing.T) {
 		t.Errorf("after report: status %q, %d metering rows; want completed and none (the frontend prices it)", status, meterRows)
 	}
 
+	// A chosen job_id: placed once (201), a repeat returns the same job (200)
+	// and writes nothing new, different work under it is refused (409).
+	chosen := uuid.NewString()
+	withID := map[string]any{"job_id": chosen, "node_id": nodeID, "workload_type": "batch_compute", "container_image": opJobImage, "cpu_cores": 1, "ram_mb": 512}
+	if resp, out := submit(cloudyHTTP, withID); resp.StatusCode != http.StatusCreated || out["job_id"] != chosen {
+		t.Fatalf("chosen id: status %d, %v; want 201 with %s", resp.StatusCode, out, chosen)
+	}
+	if resp, out := submit(cloudyHTTP, withID); resp.StatusCode != http.StatusOK || out["job_id"] != chosen || out["node_id"] != nodeID {
+		t.Errorf("repeat: status %d, %v; want 200 with the same job", resp.StatusCode, out)
+	}
+	var chosenRows int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id = $1`, chosen).Scan(&chosenRows); err != nil || chosenRows != 1 {
+		t.Errorf("rows for the chosen id = %d (%v), want 1", chosenRows, err)
+	}
+	withID["ram_mb"] = 2048
+	if resp, _ := submit(cloudyHTTP, withID); resp.StatusCode != http.StatusConflict {
+		t.Errorf("same id, different work: status %d, want 409", resp.StatusCode)
+	}
+
 	// The operator cannot place work on a participant's node.
 	var pid, pnode string
 	if err := db.Pool.QueryRow(ctx, `INSERT INTO participants (email, display_name) VALUES ('opjobs-p@test.com','P') RETURNING id`).Scan(&pid); err != nil {
