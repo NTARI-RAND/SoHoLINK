@@ -45,7 +45,10 @@ type APIServer struct {
 // that also accept SPIFFE (currently node-pubkey enrollment). Both nil (or a
 // degraded idSource) leaves those routes SPIFFE-only — the pre-operator
 // behavior — so the parameters are additive and backward compatible.
-func New(db *store.DB, registry *orchestrator.NodeRegistry, idSource *identity.Source, addr string, metricsAddr string, allowlistPath string, protocolV0 http.Handler, opVerifier operatorVerifier, coordinatorID string) *APIServer {
+//
+// opJobs, with opVerifier, mounts POST /operators/jobs (slice 2): an operator
+// places a job on one of its own nodes. nil leaves the route unmounted.
+func New(db *store.DB, registry *orchestrator.NodeRegistry, idSource *identity.Source, addr string, metricsAddr string, allowlistPath string, protocolV0 http.Handler, opVerifier operatorVerifier, coordinatorID string, opJobs operatorJobSubmitter) *APIServer {
 	// authMux: all routes that require a valid SPIFFE SVID.
 	authMux := http.NewServeMux()
 	registerNodeRoutes(authMux, db, registry)
@@ -75,6 +78,11 @@ func New(db *store.DB, registry *orchestrator.NodeRegistry, idSource *identity.S
 	// wired whenever an operator verifier exists.
 	if opVerifier != nil {
 		top.Handle("POST /operators/nodes", OperatorAuth(opVerifier, coordinatorID, handleRegisterOperatorNode(db)))
+	}
+	// Operator jobs (slice 2, migration 031): operator credential only, and
+	// only for the operator's own nodes. Wired when an orchestrator is given.
+	if opVerifier != nil && opJobs != nil {
+		top.Handle("POST /operators/jobs", OperatorAuth(opVerifier, coordinatorID, handleSubmitOperatorJob(opJobs)))
 	}
 	if idSource != nil {
 		top.Handle("/", identity.RequireSPIFFE(idSource.BundleSource(), authMux))

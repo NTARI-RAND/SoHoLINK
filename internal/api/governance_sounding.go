@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -429,6 +430,11 @@ func (g *GovernanceServer) handleAdminSoundingPage(w http.ResponseWriter, r *htt
 	ops, err := g.sounding.Operators(ctx)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	if selectedOp != "" && !slices.Contains(ops, selectedOp) {
+		http.Error(w, "unknown operator", http.StatusNotFound)
 		return
 	}
 
