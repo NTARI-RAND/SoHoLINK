@@ -94,9 +94,10 @@ func PollScheduledJobs(ctx context.Context, db *DB, nodeID string) ([]Dispatched
 // was not in 'running' status.
 func CompleteJob(ctx context.Context, db *DB, jobID string, exitCode *int, failureCause string, tmpfsExhausted bool) (string, error) {
 	var workloadType string
+	var operatorJob bool
 	if err := db.Pool.QueryRow(ctx,
-		`SELECT workload_type::text FROM jobs WHERE id = $1`, jobID,
-	).Scan(&workloadType); err != nil {
+		`SELECT workload_type::text, operator_id IS NOT NULL FROM jobs WHERE id = $1`, jobID,
+	).Scan(&workloadType, &operatorJob); err != nil {
 		return "", fmt.Errorf("complete job %s: read workload type: %w", jobID, err)
 	}
 
@@ -114,7 +115,9 @@ func CompleteJob(ctx context.Context, db *DB, jobID string, exitCode *int, failu
 		newStatus = "awaiting_pickup"
 	default:
 		newStatus = "completed"
-		shouldMeter = true
+		// An operator job (migration 031) is priced and paid by its frontend
+		// (Cloudy decisions 0002, 0003): the coordinator meters no money for it.
+		shouldMeter = !operatorJob
 	}
 
 	// completed_at is set only on terminal statuses. awaiting_pickup is
