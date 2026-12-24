@@ -32,6 +32,11 @@ type JobAssignment struct {
 	JobToken  string `json:"job_token"`
 	Image     string `json:"container_image"`
 	PrinterID string `json:"printer_id,omitempty"`
+
+	// The job's billed share of this node (see JobCaps). nil when the control
+	// plane is older than these fields.
+	CPUCores *int   `json:"cpu_cores"`
+	RAMMB    *int64 `json:"ram_mb"`
 }
 
 // HeartbeatAgent manages registration, heartbeating, and job polling

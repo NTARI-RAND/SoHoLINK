@@ -11,6 +11,11 @@ import (
 )
 
 // HardwareProfile holds the agent-reported capabilities of a node.
+//
+// It is also the stored record: nodes.hardware_profile holds it as JSON under
+// these Go field names (CPUCores, RAMMB, GPUPresent, StorageGB, BandwidthMbps),
+// which metering and the marketplace read. The agent's wire names (cpu_cores,
+// ram_mb, ...) are translated at the API and never stored. Do not add json tags.
 type HardwareProfile struct {
 	CPUCores      int
 	RAMMB         int

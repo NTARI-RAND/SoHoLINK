@@ -9,41 +9,58 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// jobShareSQL is a job's share of its node: the cores and memory the job asked
+// for (jobs.cpu_cores, jobs.ram_mb), capped at what the node offers (its
+// CPUCores, and its RAMMB times the default profile's ram_pct). The node's
+// hardware is self-reported, so it can only lower the share, never raise it.
+// LEAST skips a missing (NULL) node value; GREATEST(0, ...) stops a negative
+// report from turning a bill into a credit.
+//
+// It expects the aliases j (jobs), n (the job's node) and rp (the node's
+// default resource_profiles row, LEFT JOINed). ComputeMetering bills this share
+// and PollScheduledJobs sends it to the agent as the container's limit, so what
+// a job pays for and what it may use come from one formula.
+const jobShareSQL = `
+		    SELECT GREATEST(0, LEAST(COALESCE(j.cpu_cores, 0),
+		                             (n.hardware_profile->>'CPUCores')::int))   AS cores,
+		           GREATEST(0, LEAST(COALESCE(j.ram_mb, 0)::bigint,
+		                             (n.hardware_profile->>'RAMMB')::bigint
+		                                 * COALESCE(rp.ram_pct, 100) / 100))    AS ram_mb`
+
 // ComputeMetering calculates resource consumption and earnings for a completed
-// job and writes a record to job_metering. It is idempotent — calling it twice
-// for the same job is safe. Returns nil if the job is not found or not yet
+// job and writes a record to job_metering. It bills the job's share (see
+// jobShareSQL), the same share the agent holds the job's container to.
+//
+// It is idempotent — calling it twice for the same job is safe. Returns nil if the job is not found or not yet
 // completed (started_at / completed_at not set).
 func ComputeMetering(ctx context.Context, db *DB, jobID string) error {
 	var (
 		startedAt, completedAt time.Time
 		cpuEnabled             bool
-		ramPct, storageGB      int
-		cpuCores               int
-		ramMB                  int64
+		storageGB              int
+		billedCores            int
+		billedRAMMB            int64
 		priceMultiplier        float64
 	)
 
 	err := db.Pool.QueryRow(ctx, `
 		SELECT j.started_at, j.completed_at,
 		       COALESCE(rp.cpu_enabled, true),
-		       COALESCE(rp.ram_pct, 100),
 		       COALESCE(rp.storage_gb, 0),
 		       COALESCE(rp.price_multiplier, 1.0),
-		       hw.cpu_cores, hw.ram_mb
+		       share.cores, share.ram_mb
 		FROM jobs j
 		JOIN nodes n ON n.id = j.node_id
 		LEFT JOIN resource_profiles rp ON rp.node_id = n.id AND rp.is_default = TRUE
-		CROSS JOIN LATERAL (
-		    SELECT (n.hardware_profile->>'CPUCores')::int    AS cpu_cores,
-		           (n.hardware_profile->>'RAMMB')::bigint    AS ram_mb
-		) hw
+		CROSS JOIN LATERAL (`+jobShareSQL+`
+		) share
 		WHERE j.id = $1
 		  AND j.started_at IS NOT NULL
 		  AND j.completed_at IS NOT NULL`,
 		jobID,
 	).Scan(&startedAt, &completedAt,
-		&cpuEnabled, &ramPct, &storageGB,
-		&priceMultiplier, &cpuCores, &ramMB)
+		&cpuEnabled, &storageGB,
+		&priceMultiplier, &billedCores, &billedRAMMB)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -55,9 +72,9 @@ func ComputeMetering(ctx context.Context, db *DB, jobID string) error {
 
 	var cpuCoreHours float64
 	if cpuEnabled {
-		cpuCoreHours = float64(cpuCores) * durationHours
+		cpuCoreHours = float64(billedCores) * durationHours
 	}
-	ramGBHours := float64(ramMB) / 1024.0 * float64(ramPct) / 100.0 * durationHours
+	ramGBHours := float64(billedRAMMB) / 1024.0 * durationHours
 	storageGBMonths := float64(storageGB) / 730.0 * durationHours
 
 	// Fetch current platform rates.

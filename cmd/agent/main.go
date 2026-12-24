@@ -331,6 +331,13 @@ func runJob(
 		return
 	}
 
+	// Hold the container to the share the job is billed for.
+	caps, ok := agent.JobCaps(job, hw)
+	if !ok {
+		slog.Warn("job has no usable resource share — skipping execution", "job_id", job.JobID)
+		return
+	}
+
 	slog.Info("starting job", "job_id", job.JobID)
 
 	done := make(chan struct{})
@@ -359,11 +366,7 @@ func runJob(
 		JobID:          job.JobID,
 		JobToken:       job.JobToken,
 		ConnectionPath: connectionPath,
-		Caps: agent.CapProfile{
-			CPUEnabled: true,
-			CPUCores:   hw.CPUCores,
-			RAMBytes:   hw.RAMMB * 1024 * 1024,
-		},
+		Caps:           caps,
 	}
 
 	// Start the container. On error, stop the telemetry goroutine and bail.
