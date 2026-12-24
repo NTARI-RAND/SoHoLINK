@@ -448,7 +448,8 @@ test(wasm): add executor unit tests
 2. Write tests first for new packages
 3. Run pre-commit checklist above
 4. Open PR against `main` — CI runs tests across Linux, macOS, Windows
-5. Squash merge after review approval
+5. To bring your branch up to date, merge `main` into it. Do not rebase a branch that is under review
+6. After approval, a maintainer merges the PR with a merge commit. Squash and rebase merges are turned off in all NTARI-RAND repositories, because they replace your signed commits with new, unsigned ones
 
 ---
 

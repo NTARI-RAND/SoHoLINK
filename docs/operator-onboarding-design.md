@@ -223,7 +223,7 @@ States on `operators.onboarding_state`: `pending_verification → verified → a
 | Method + path | Purpose |
 |---|---|
 | `POST /operators/invites` | mint an invite token (optionally pin a reserved slug) |
-| `GET /admin/operators` | queue: pending / verified+passed / active / revoked |
+| `GET /admin/operators` | queue: pending / verified+passed / active / revoked; `?state=pending\|verified\|ready\|active\|revoked` narrows the table and leaves the counts unchanged |
 | `GET /admin/operators/{id}` | full detail: registered pubkeys, verify bools, latest run verdicts |
 | `POST /admin/operators/{id}/activate` | verified + conformance + keyset-hash match → active |
 | `POST /admin/operators/{id}/revoke` | active → revoked (kill switch; high-blast-radius confirm) |
