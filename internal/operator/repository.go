@@ -508,6 +508,20 @@ func (r *Repository) RecordUsageAndExpire(ctx context.Context, operatorID string
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	swapRequired, err = recordUsageAndExpire(ctx, tx, operatorID, idx0, idx1)
+	if err != nil {
+		return false, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("operator: commit usage: %w", err)
+	}
+	return swapRequired, nil
+}
+
+func recordUsageAndExpire(ctx context.Context, tx pgx.Tx, operatorID string, idx0, idx1 int) (bool, error) {
+	var swapRequired bool
+
 	// Count current active keys up front; expiry must not drop below the floor.
 	var activeCount int
 	if err := tx.QueryRow(ctx, `
@@ -553,9 +567,6 @@ func (r *Repository) RecordUsageAndExpire(ctx context.Context, operatorID string
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("operator: commit usage: %w", err)
-	}
 	return swapRequired, nil
 }
 
@@ -585,6 +596,10 @@ func (r *Repository) RegisterReplacementKey(ctx context.Context, rot OperatorRot
 		return fmt.Errorf("operator: begin rotation tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+
+	if err := lockActiveOperator(ctx, tx, rot.OperatorID); err != nil {
+		return err
+	}
 
 	// Load the current active keyset under a row lock so a concurrent rotation
 	// cannot race the verify/swap.
@@ -740,9 +755,23 @@ func (r *Repository) CheckAndAdvance(ctx context.Context, operatorID, coordinato
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	if err := checkAndAdvance(ctx, tx, operatorID, coordinatorID, seq, nonce, scope, nonceExpiry); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		// Fail closed: a commit failure means we cannot be sure the replay
+		// state persisted -> reject the transmission.
+		return fmt.Errorf("operator: commit replay: %w", err)
+	}
+	return nil
+}
+
+func checkAndAdvance(ctx context.Context, tx pgx.Tx, operatorID, coordinatorID string, seq uint64, nonce []byte, scope string, nonceExpiry time.Time) error {
+
 	// Insert the nonce first: the PRIMARY KEY makes single-use enforcement
 	// atomic. A duplicate nonce is a replay regardless of Seq.
-	_, err = tx.Exec(ctx, `
+	_, err := tx.Exec(ctx, `
 		INSERT INTO operator_nonces (nonce, operator_id, scope, expires_at)
 		VALUES ($1, $2, $3, $4)`,
 		nonce, operatorID, scope, nonceExpiry,
@@ -786,11 +815,6 @@ func (r *Repository) CheckAndAdvance(ctx context.Context, operatorID, coordinato
 		return fmt.Errorf("operator: advance replay window: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		// Fail closed: a commit failure means we cannot be sure the replay
-		// state persisted -> reject the transmission.
-		return fmt.Errorf("operator: commit replay: %w", err)
-	}
 	return nil
 }
 

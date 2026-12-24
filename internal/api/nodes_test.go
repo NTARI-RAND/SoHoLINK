@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -2343,5 +2344,37 @@ func TestHandleHeartbeat_AbsentLoadFieldsDefaultZero(t *testing.T) {
 	}
 	if entry.CPUUtilPct != 0 {
 		t.Errorf("CPUUtilPct should default 0 for old agents, got %v", entry.CPUUtilPct)
+	}
+}
+
+func TestHandleRegisterNodePubkeyMLDSA65FirstWriteWins(t *testing.T) {
+	db := connectAPITestDB(t)
+	ps := newAPIServer(t, db)
+	pid := seedAPIParticipant(t, db, "pubkey_pq@test.com")
+	nodeID := seedPubkeyNode(t, db, pid)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := key.PublicKey().Bytes()
+	body := map[string]any{"node_id": nodeID, "algo": "ml-dsa-65", "public_key": base64.StdEncoding.EncodeToString(pub)}
+	for i := 0; i < 2; i++ {
+		w := postJSONAs(t, ps.handleRegisterNodePubkey, "/nodes/pubkey", body, nodeID)
+		if w.Code != http.StatusOK {
+			t.Fatalf("enrollment %d = %d: %s", i, w.Code, w.Body.String())
+		}
+	}
+	legacy, _ := testEd25519PubkeyB64(t)
+	w := postJSONAs(t, ps.handleRegisterNodePubkey, "/nodes/pubkey", map[string]any{"node_id": nodeID, "public_key": legacy}, nodeID)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("legacy overwrite = %d, want conflict", w.Code)
+	}
+	var stored []byte
+	var algo string
+	if err := db.Pool.QueryRow(context.Background(), "SELECT public_key, algo FROM node_protocol_keys WHERE node_id = $1", nodeID).Scan(&stored, &algo); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pub, stored) || algo != "ml-dsa-65" {
+		t.Fatalf("enrolled PQ key or algorithm changed: algo = %q", algo)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -188,5 +189,34 @@ func TestRegisterOperatorNode_NotMountedWithoutVerifier(t *testing.T) {
 	s.srv.Handler.ServeHTTP(rec, req)
 	if rec.Code == http.StatusCreated || rec.Code == http.StatusOK {
 		t.Fatalf("route served without an operator verifier: %d", rec.Code)
+	}
+}
+
+func TestRegisterOperatorNodePersistsMLDSA65(t *testing.T) {
+	db := connectAPITestDB(t)
+	seedAPIOperator(t, db, "op-pq-node")
+	privs, km := testKeyset(t)
+	server := New(db, orchestrator.NewNodeRegistry(), nil, "", "", "", nil, &fakeVerifier{km: km}, "soholink-test")
+	id := uuid.NewString()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := key.PublicKey().Bytes()
+	body := operatorNodeBody(t, map[string]any{"node_id": id, "algo": "ml-dsa-65", "public_key": base64.StdEncoding.EncodeToString(pub)})
+	req := httptest.NewRequest(http.MethodPost, "/operators/nodes", bytes.NewReader(body))
+	req.Header.Set(OperatorHeader, EncodeOperatorHeader(signedTransmission(t, privs, "op-pq-node", 1, 0, 1)))
+	rec := httptest.NewRecorder()
+	server.srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("signed registration = %d: %s", rec.Code, rec.Body)
+	}
+	var stored []byte
+	var algo string
+	if err := db.Pool.QueryRow(context.Background(), "SELECT public_key, algo FROM node_protocol_keys WHERE node_id = $1", id).Scan(&stored, &algo); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stored, pub) || algo != "ml-dsa-65" {
+		t.Fatalf("registered unexpected key or algorithm: %q", algo)
 	}
 }
