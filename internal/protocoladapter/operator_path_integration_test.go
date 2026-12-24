@@ -250,3 +250,56 @@ func TestV0_OperatorPath_EndToEnd(t *testing.T) {
 		t.Errorf("no credential = %d, want 401", resp.StatusCode)
 	}
 }
+
+// Without SPIRE (degraded mode), the operator path on /v0 still works: an
+// operator lists and heartbeats its own node, and polls for it. Requests
+// without an operator credential get the 503, and another operator's
+// credential is still refused. This is how a frontend-only coordinator (no
+// direct nodes, so no SPIRE) runs.
+func TestV0_OperatorPath_DegradedMode(t *testing.T) {
+	f := setupAdapterFixture(t, stubFees{decl: testFeeDecl()})
+	seedAdapterOperator(t, f.db, "op-deg")
+	seedAdapterOperator(t, f.db, "op-deg-other")
+	opNode, opNodePriv := operatorNode(t, f.db, "op-deg")
+
+	privs, km := operatorKeyset(t)
+	otherPrivs, otherKM := operatorKeyset(t)
+	v := e2eVerifier{keys: map[string]map[int]operator.KeyRecord{"op-deg": km, "op-deg-other": otherKM}}
+	gate := func(bare, spiffeGated http.Handler) http.Handler {
+		return api.OperatorOrSPIFFE(v, "soholink", spiffeGated, bare)
+	}
+	srv := httptest.NewServer(NewHandler(f.adapter, nil, true, gate))
+	t.Cleanup(srv.Close)
+	cloudy := &httpjson.Client{BaseURL: srv.URL, HTTP: &http.Client{Transport: &operatorTransport{t: t, operatorID: "op-deg", privs: privs}}}
+	intruder := &httpjson.Client{BaseURL: srv.URL, HTTP: &http.Client{Transport: &operatorTransport{t: t, operatorID: "op-deg-other", privs: otherPrivs}}}
+	ctx := context.Background()
+
+	l := listing.CapabilityListing{NodeID: protoidentity.NodeID(opNode), Class: listing.ClassStandard,
+		Capacity: listing.Capacity{VCPUs: 4, MemMB: 8192, DiskMB: 100 * 1024},
+		OptIn:    listing.WorkloadOptIn{Compute: true}, IssuedAt: time.Now().UTC(), Seq: 1}
+	l.Sign(opNodePriv)
+	if err := intruder.SubmitListing(ctx, l); err == nil {
+		t.Fatal("another operator's credential submitted a listing in degraded mode")
+	}
+	if err := cloudy.SubmitListing(ctx, l); err != nil {
+		t.Fatalf("SubmitListing via operator in degraded mode: %v", err)
+	}
+	hb := liveness.Heartbeat{NodeID: protoidentity.NodeID(opNode), SentAt: time.Now().UTC(), Seq: 1}
+	hb.Sign(opNodePriv)
+	if err := cloudy.Heartbeat(ctx, hb); err != nil {
+		t.Fatalf("Heartbeat via operator in degraded mode: %v", err)
+	}
+	if _, err := cloudy.PollJobs(ctx, protoidentity.NodeID(opNode)); err != nil {
+		t.Fatalf("PollJobs via operator in degraded mode: %v", err)
+	}
+
+	// No operator credential: the SPIFFE path, which is unavailable.
+	resp, err := http.Post(srv.URL+"/v0/heartbeat", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("request without an operator credential in degraded mode: %d, want 503", resp.StatusCode)
+	}
+}
