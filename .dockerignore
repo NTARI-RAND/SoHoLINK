@@ -1,0 +1,39 @@
+# Keep secrets, local state and VCS data out of the Docker build context.
+# Paths are relative to the context root (the repo root for Dockerfile.*).
+# A pattern without **/ matches only at the root.
+
+# Environment files
+**/.env*
+
+# Cloudflare tunnel credentials (CLOUDFLARED_DIR)
+cloudflared/
+deploy/cloudflared/
+
+# Keys and certificates
+deploy/spire/x509pop/
+**/tls/
+**/*.pem
+**/*.key
+**/*.priv
+**/*priv.b64
+allowlist-dev*
+
+# Host-specific files
+docker-compose.override.yml
+.claude/settings.local.json
+
+# VCS metadata (no image uses it)
+.git/
+
+# Local binaries, databases, logs and runtime data.
+# *.msi is kept on purpose: the portal image serves
+# web/static/SoHoLINK-Setup.msi when it is present.
+**/*.exe
+**/*.db
+**/*.db-*
+**/*.log
+**/cookies.txt
+data/
+merkle/
+accounting/
+logs/
