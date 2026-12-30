@@ -14,6 +14,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
+    # Test with the Go version from go.mod, and with the Go version that
+    # the Docker images (golang:1.27-alpine) and the Ansible playbook ship.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - go-version-file: go.mod
+          - go-version: '1.27.5'
+
     services:
       postgres:
         image: timescale/timescaledb:latest-pg16
@@ -39,7 +48,10 @@ jobs:
           # go.mod requires (Go auto-downloads the newer toolchain at
           # build time; cache restoration then collides on toolchain
           # files already present on disk).
-          go-version-file: go.mod
+          # The second matrix entry sets go-version instead. It is newer
+          # than go.mod requires, so no toolchain download happens.
+          go-version-file: ${{ matrix.go-version-file }}
+          go-version: ${{ matrix.go-version }}
 
       - name: Verify build
         env:
