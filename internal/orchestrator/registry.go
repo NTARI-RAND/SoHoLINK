@@ -102,10 +102,15 @@ func NewNodeRegistry() *NodeRegistry {
 	return &NodeRegistry{nodes: make(map[string]NodeEntry)}
 }
 
-// Register adds or replaces a node entry.
+// Register adds or replaces a node entry. Replacing an entry keeps its
+// InFlight count: placements still running on the node belong to the
+// registry, not to the caller refreshing the node's hardware or location.
 func (r *NodeRegistry) Register(entry NodeEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if existing, ok := r.nodes[entry.NodeID]; ok {
+		entry.InFlight = existing.InFlight
+	}
 	r.nodes[entry.NodeID] = entry
 }
 
