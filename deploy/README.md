@@ -162,3 +162,38 @@ exactly `Prometheus` or edit the `datasource` field in each JSON before importin
 
 `deploy/ansible/vars.yml` contains only non-sensitive configuration (addresses, paths, domain).
 All secrets live exclusively in `/etc/soholink/*.env` on the server — never committed to git.
+
+---
+
+## Release images
+
+The workflow `.github/workflows/release-images.yml` publishes the images when a version tag is pushed:
+
+```bash
+git fetch origin
+git tag -a v0.2.0 -m "v0.2.0" origin/main
+git push origin v0.2.0
+```
+
+It publishes only if that commit is on `main` and CI and CodeQL passed for it there. Only maintainers should be able to push `v*` tags (GitHub: repository settings, Rules).
+
+| Image | Program |
+|---|---|
+| `ghcr.io/ntari-rand/soholink-orchestrator` | `cmd/orchestrator` |
+| `ghcr.io/ntari-rand/soholink-portal` | `cmd/portal` |
+| `ghcr.io/ntari-rand/soholink-governance` | `cmd/governance` (loopback only) |
+| `ghcr.io/ntari-rand/soholink-sitesvc` | `cmd/sitesvc` |
+| `ghcr.io/ntari-rand/soholink-pg-backup` | `deploy/pg-backup` |
+
+Check that an image came from this workflow at that version before you run it:
+
+```bash
+gh attestation verify oci://ghcr.io/ntari-rand/soholink-portal:v0.2.0 \
+  --repo NTARI-RAND/SoHoLINK \
+  --signer-workflow NTARI-RAND/SoHoLINK/.github/workflows/release-images.yml \
+  --source-ref refs/tags/v0.2.0
+```
+
+- Publishing changes nothing on any server. `redeploy.sh` still builds on the server and does not use these images.
+- The images hold no keys or passwords; those come from the environment at run time.
+- The published portal image does not include `web/static/SoHoLINK-Setup.msi`, because the installer is not in git. A server that offers the download must mount the file.

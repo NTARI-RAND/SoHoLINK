@@ -1,0 +1,170 @@
+name: Release images
+
+# Pushing a version tag (vMAJOR.MINOR.PATCH) builds the container images,
+# publishes them to ghcr.io and attests them: a signed GitHub record that each
+# image came from this workflow at that commit. See deploy/README.md, "Release
+# images".
+#
+# A pull request that touches the image build files builds the same images and
+# publishes nothing.
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  pull_request:
+    branches: [main]
+    paths:
+      - "Dockerfile.*"
+      - ".dockerignore"
+      - "deploy/pg-backup/**"
+      - ".github/workflows/release-images.yml"
+
+# Read-only by default. Only the publish job can write packages.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Pull requests: every image must still build. Nothing is published.
+  # Keep this image list the same as the one in the publish job.
+  try-build:
+    name: Try ${{ matrix.image }}
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: orchestrator
+            context: .
+            file: Dockerfile.orchestrator
+          - image: portal
+            context: .
+            file: Dockerfile.portal
+          - image: governance
+            context: .
+            file: Dockerfile.governance
+          - image: sitesvc
+            context: .
+            file: Dockerfile.sitesvc
+          - image: pg-backup
+            context: deploy/pg-backup
+            file: deploy/pg-backup/Dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: false
+
+  # Version tags: publish only a commit that is on main and passed its checks
+  # there (the same rule deploy/redeploy.sh applies on node1).
+  check-version:
+    name: Check the version
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The commit must be on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME points to $GITHUB_SHA, which is not on main."
+            exit 1
+          fi
+      - name: CI and CodeQL must have passed on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wf in ci.yml codeql.yml; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$GITHUB_SHA&branch=main&event=push&per_page=1" \
+              --jq '.workflow_runs[0] | if . == null then "no run" elif .status != "completed" then .status else .conclusion end')
+            echo "$wf: $result"
+            if [ "$result" != "success" ]; then
+              echo "::error::$wf on main for $GITHUB_SHA: $result. Tag the newest commit of a push to main, after its checks pass."
+              exit 1
+            fi
+          done
+
+  publish:
+    name: Publish ${{ matrix.image }}
+    needs: check-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: orchestrator
+            context: .
+            file: Dockerfile.orchestrator
+          - image: portal
+            context: .
+            file: Dockerfile.portal
+          - image: governance
+            context: .
+            file: Dockerfile.governance
+          - image: sitesvc
+            context: .
+            file: Dockerfile.sitesvc
+          - image: pg-backup
+            context: deploy/pg-backup
+            file: deploy/pg-backup/Dockerfile
+    env:
+      IMAGE: ghcr.io/ntari-rand/soholink-${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # No build cache, on purpose: a release never reuses layers that another
+      # run could have written.
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+          # The attestation below is the provenance record.
+          provenance: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Show the exact image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "- \`$IMAGE:$GITHUB_REF_NAME@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
