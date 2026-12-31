@@ -152,6 +152,10 @@ plugins {
 		}
 	}
 
+	// The node is claimed: agent.conf was loaded or just saved. Runs on every
+	// start, before anything below can stop the agent.
+	onClaimed()
+
 	// Wait for the SPIRE Workload API socket before constructing HeartbeatAgent.
 	// On first run the SPIRE agent needs time to attest to the server.
 	slog.Info("waiting for SPIRE agent socket", "path", spiffeSocket)
