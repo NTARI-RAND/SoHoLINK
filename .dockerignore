@@ -18,6 +18,11 @@ deploy/spire/x509pop/
 **/*priv.b64
 allowlist-dev*
 
+# Database backups and waitlist sign-ups (personal data)
+**/SoHoLINK-backups/
+**/dump-*.sql.gz
+**/waitlist.jsonl
+
 # Host-specific files
 docker-compose.override.yml
 .claude/settings.local.json
