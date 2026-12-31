@@ -73,6 +73,13 @@ func (r SubmitJobRequest) Validate() error {
 	if !r.WorkloadType.IsValid() {
 		return fmt.Errorf("unknown WorkloadType %q", r.WorkloadType)
 	}
+	// Every job, print included, runs in a container that the agent holds to
+	// the job's share of cores and memory (agent.JobCaps refuses a zero
+	// share), and metering bills that share (store.ComputeMetering).
+	if r.CPUCores <= 0 || r.RAMMB <= 0 || r.StorageGB < 0 {
+		return fmt.Errorf("CPUCores and RAMMB must be positive and StorageGB not negative, got %d, %d and %d",
+			r.CPUCores, r.RAMMB, r.StorageGB)
+	}
 	return nil
 }
 

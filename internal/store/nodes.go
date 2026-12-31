@@ -24,16 +24,17 @@ type NodePlacementRow struct {
 }
 
 // UpdateNodeCapabilities updates a node's certified class and merges the
-// listed capacity into its hardware_profile JSONB. The merge (||) touches
-// only cpu_cores / ram_mb / storage_gb — gpu_present and bandwidth_mbps are
-// unknown to a protocol CapabilityListing and are preserved as-is.
+// listed capacity into its hardware_profile JSONB, under the record's names
+// (see orchestrator.HardwareProfile). The merge (||) touches only CPUCores /
+// RAMMB / StorageGB — GPUPresent and BandwidthMbps are unknown to a protocol
+// CapabilityListing and are preserved as-is.
 func UpdateNodeCapabilities(ctx context.Context, db *DB, nodeID, nodeClass string, cpuCores, ramMB, storageGB int) (NodePlacementRow, error) {
 	var row NodePlacementRow
 	err := db.Pool.QueryRow(ctx,
 		`UPDATE nodes
 		 SET node_class       = $2::node_class,
 		     hardware_profile = hardware_profile || jsonb_build_object(
-		         'cpu_cores', $3::int, 'ram_mb', $4::int, 'storage_gb', $5::int),
+		         'CPUCores', $3::int, 'RAMMB', $4::int, 'StorageGB', $5::int),
 		     updated_at       = NOW()
 		 WHERE id = $1
 		 RETURNING COALESCE(participant_id::text, ''), COALESCE(country_code, ''),
