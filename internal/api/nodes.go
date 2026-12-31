@@ -119,6 +119,13 @@ func registerNodeRoutes(mux *http.ServeMux, db *store.DB, registry *orchestrator
 
 func handleRegisterNode(db *store.DB, registry *orchestrator.NodeRegistry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// A node's own agent sends no secret. RequireSPIFFE has already
+		// authenticated it, so it may refresh its own record and nothing else.
+		if r.Header.Get("X-Register-Secret") == "" {
+			refreshOwnNode(w, r, db, registry)
+			return
+		}
+
 		// Programmatic registration requires a pre-shared secret so arbitrary
 		// callers cannot register nodes on behalf of any participant.
 		// Set CONTROL_PLANE_REGISTER_SECRET to enable this endpoint; leave it
@@ -225,6 +232,101 @@ func handleRegisterNode(db *store.DB, registry *orchestrator.NodeRegistry) http.
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]bool{"registered": true}) //nolint:errcheck
 	}
+}
+
+// refreshOwnNode serves POST /nodes/register for a node that reports on itself
+// at startup and after a hardware change. It updates an existing node only, and
+// only its hardware and printers. The owner, class, country and region come from
+// the stored record, never from the request, so a node cannot move its payouts
+// to another participant or raise its own class.
+func refreshOwnNode(w http.ResponseWriter, r *http.Request, db *store.DB, registry *orchestrator.NodeRegistry) {
+	var req registerNodeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.NodeID == "" {
+		writeError(w, http.StatusBadRequest, "node_id is required")
+		return
+	}
+	// See handleCompleteJob for the binding rationale.
+	spiffeID, ok := identity.SPIFFEIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "no SPIFFE identity in context")
+		return
+	}
+	if spiffeID.Path() != "/node/"+req.NodeID {
+		writeError(w, http.StatusForbidden, "SPIFFE identity does not match node")
+		return
+	}
+
+	// Stored under the record's names, which metering and the marketplace read.
+	// The agent's wire names (cpu_cores, ram_mb, ...) are removed below where an
+	// older claim stored them.
+	hw := orchestrator.HardwareProfile{
+		CPUCores:      req.HardwareProfile.CPUCores,
+		RAMMB:         req.HardwareProfile.RAMMB,
+		GPUPresent:    req.HardwareProfile.GPUPresent,
+		StorageGB:     req.HardwareProfile.StorageGB,
+		BandwidthMbps: req.HardwareProfile.BandwidthMbps,
+	}
+	hwJSON, err := json.Marshal(hw)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encode hardware profile")
+		return
+	}
+
+	// Keep what the registry already tracks for this node (in-flight jobs and
+	// the last load sample). A restarted orchestrator has no entry yet.
+	entry, _ := registry.Get(req.NodeID)
+	err = db.Pool.QueryRow(r.Context(), `
+		UPDATE nodes SET
+			status           = 'online'::node_status,
+			hardware_profile = (hardware_profile - 'cpu_cores' - 'ram_mb' - 'gpu_present'
+			                    - 'storage_gb' - 'bandwidth_mbps') || $2::jsonb,
+			updated_at       = NOW()
+		WHERE id = $1
+		RETURNING COALESCE(participant_id::text, ''), COALESCE(operator_id, ''),
+		          node_class::text, COALESCE(country_code, ''), COALESCE(region, ''),
+		          opt_out_compute, opt_out_storage, opt_out_printing,
+		          EXISTS(SELECT 1 FROM node_printers WHERE node_id = $1 AND enabled = TRUE)`,
+		req.NodeID, string(hwJSON),
+	).Scan(&entry.ParticipantID, &entry.OperatorID,
+		&entry.NodeClass, &entry.CountryCode, &entry.Region,
+		&entry.OptOutCompute, &entry.OptOutStorage, &entry.OptOutPrinting,
+		&entry.HasEnabledPrinter)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "database error")
+		return
+	}
+
+	// ON CONFLICT preserves the enabled flag set by the portal.
+	for _, p := range req.HardwareProfile.Printers {
+		if _, err := db.Pool.Exec(r.Context(), `
+			INSERT INTO node_printers (node_id, printer_id, printer_name)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (node_id, printer_id) DO UPDATE SET
+				printer_name = EXCLUDED.printer_name,
+				detected_at  = NOW()`,
+			req.NodeID, p.ID, p.Name,
+		); err != nil {
+			writeError(w, http.StatusInternalServerError, "database error")
+			return
+		}
+	}
+
+	entry.NodeID = req.NodeID
+	entry.Status = "online"
+	entry.LastHeartbeat = time.Now()
+	entry.HardwareProfile = hw
+	registry.Register(entry)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{"registered": true}) //nolint:errcheck
 }
 
 // handleClaimNode is the installer-facing registration endpoint.

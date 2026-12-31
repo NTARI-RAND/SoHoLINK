@@ -94,7 +94,8 @@ they currently live in the portal binary.
 | `SPIFFE_ENDPOINT_SOCKET` | yes | node-local SPIRE agent socket |
 | `AGENT_REGISTER_TOKEN`, `AGENT_COUNTRY_CODE` | first-run claim flow | single-use portal token |
 | `AGENT_REGION` | no | |
-| `AGENT_PROVIDER_ID`, `AGENT_NODE_CLASS`, `AGENT_TOKEN_SECRET` | legacy/programmatic registration path | normal installs use the claim flow + `agent.conf` |
+| `AGENT_NODE_CLASS` | yes | the Windows installer sets it; the class of a claimed node comes from its stored record |
+| `AGENT_PROVIDER_ID`, `AGENT_TOKEN_SECRET` | no: legacy registration path | normal installs use the claim flow + `agent.conf` |
 
 ### `cmd/seed` (dev/load-test only)
 

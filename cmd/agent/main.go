@@ -176,7 +176,7 @@ plugins {
 
 	cfg := agent.AgentConfig{
 		NodeID:           nodeCfg.NodeID,
-		ProviderID:       mustEnv("AGENT_PROVIDER_ID"),
+		ProviderID:       os.Getenv("AGENT_PROVIDER_ID"), // optional: the control plane knows the owner from the claim
 		NodeClass:        mustEnv("AGENT_NODE_CLASS"),
 		CountryCode:      mustEnv("AGENT_COUNTRY_CODE"),
 		ControlPlaneAddr: controlPlaneAddr,
