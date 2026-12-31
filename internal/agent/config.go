@@ -22,15 +22,21 @@ type NodeConfig struct {
 // On Windows this is %PROGRAMDATA%\SoHoLINK\agent.conf.
 // Falls back to the current directory on other platforms.
 func DefaultConfigPath() string {
-	if dir := os.Getenv("PROGRAMDATA"); dir != "" {
-		return filepath.Join(dir, "SoHoLINK", "agent.conf")
+	if dir := defaultDataDir(); dir != "" {
+		return filepath.Join(dir, "agent.conf")
 	}
 	return "agent.conf"
 }
 
 // LoadConfig reads and parses the agent config file at path.
 // Returns an error if the file does not exist or is malformed.
+// If path is in the agent's data folder, the folder is checked and locked
+// first (see secureConfigDir). An unsafe folder gives an error that wraps
+// ErrUnsafeDataDir.
 func LoadConfig(path string) (NodeConfig, error) {
+	if err := secureConfigDir(filepath.Dir(path), false); err != nil {
+		return NodeConfig{}, fmt.Errorf("load config: %w", err)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return NodeConfig{}, fmt.Errorf("load config: %w", err)
@@ -46,15 +52,18 @@ func LoadConfig(path string) (NodeConfig, error) {
 }
 
 // SaveConfig writes cfg as JSON to path, creating parent directories as needed.
+// If path is in the agent's data folder, the folder is checked and locked
+// before anything is written (see secureConfigDir). The file is always
+// created new: a file or link already at path is removed first.
 func SaveConfig(path string, cfg NodeConfig) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("save config: mkdir: %w", err)
+	if err := secureConfigDir(filepath.Dir(path), true); err != nil {
+		return fmt.Errorf("save config: %w", err)
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("save config: marshal: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := writeNewFile(path, data, 0o600); err != nil {
 		return fmt.Errorf("save config: write: %w", err)
 	}
 	return nil
