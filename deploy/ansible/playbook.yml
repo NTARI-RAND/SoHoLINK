@@ -36,24 +36,25 @@
       ignore_errors: true
       changed_when: false
 
-    - name: Download Go 1.24
+    - name: Download Go 1.27
       get_url:
-        url: https://go.dev/dl/go1.24.0.linux-amd64.tar.gz
-        dest: /tmp/go1.24.0.linux-amd64.tar.gz
-      when: go_check.rc != 0 or '1.24' not in go_check.stdout
+        url: https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+        dest: /tmp/go1.27.5.linux-amd64.tar.gz
+        checksum: sha256:174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+      when: go_check.rc != 0 or 'go1.27.5 ' not in go_check.stdout
 
     - name: Remove old Go installation
       file:
         path: /usr/local/go
         state: absent
-      when: go_check.rc != 0 or '1.24' not in go_check.stdout
+      when: go_check.rc != 0 or 'go1.27.5 ' not in go_check.stdout
 
-    - name: Install Go 1.24
+    - name: Install Go 1.27
       unarchive:
-        src: /tmp/go1.24.0.linux-amd64.tar.gz
+        src: /tmp/go1.27.5.linux-amd64.tar.gz
         dest: /usr/local
         remote_src: yes
-      when: go_check.rc != 0 or '1.24' not in go_check.stdout
+      when: go_check.rc != 0 or 'go1.27.5 ' not in go_check.stdout
 
     # ── SPIRE agent ───────────────────────────────────────────────────────────
     - name: Check installed SPIRE version
