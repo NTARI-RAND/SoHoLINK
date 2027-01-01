@@ -89,3 +89,19 @@ installer/windows/*.bmp
 installer/windows/soholink-agent.exe
 installer/windows/spire-agent.exe
 deploy/spire/x509pop/
+
+# Cloudflare tunnel credentials (<tunnel-id>.json). CLOUDFLARED_DIR in
+# docker-compose.yml points at the folder, e.g. ./cloudflared or
+# ./deploy/cloudflared.
+**/cloudflared/*.json
+
+# Allowlist signing key working copies (docs/operations/allowlist-signing.md)
+*priv.b64
+
+# Database backups (pg-backup, WAL archive) and waitlist sign-ups (personal data)
+SoHoLINK-backups/
+dump-*.sql.gz
+waitlist.jsonl
+
+# Host-specific Docker Compose overrides
+docker-compose.override.yml

@@ -53,10 +53,6 @@ Publish a new fee declaration with a higher sequence and a later effective
 time at microsecond precision. The ML-DSA-65 dispatcher checks the new fee
 signature before moving scheduled jobs to dispatched.
 
-The SoHoLINK review branch pins the exact protocol change from its fork so CI
-can exercise both sides. Replace the temporary fork pin with the approved
-upstream module version before merging.
-
 ## TLS key agreement
 
 Go SPIFFE endpoints and the direct NGINX TLS template explicitly enable

@@ -165,22 +165,81 @@ type adminOperatorRow struct {
 }
 
 // adminOperatorsData is the template data for gov_operators.html: the queue
-// header counts plus the operator rows.
+// header counts, the review-state filters and the operator rows. The counts always
+// cover every operator; Operators holds only those in the selected state.
 type adminOperatorsData struct {
 	TotalCount   int
 	ActiveCount  int
 	PendingCount int
 	ReadyCount   int // verified AND conformance passed (VerifiedPassed)
 	RevokedCount int
+	Filters      []adminOperatorFilter
 	Operators    []adminOperatorRow
 }
 
+// adminOperatorFilter is one review-state link above the queue table. Count is
+// the number of operators the link shows.
+type adminOperatorFilter struct {
+	Label    string
+	URL      string
+	Count    int
+	Selected bool
+}
+
+// operatorQueueStates are the ?state= values the queue accepts, in display
+// order. The matches follow the partition ListOperators counts by: a revoked
+// operator is only ever "revoked", whatever its onboarding state. "ready" is the
+// subset of "verified" that has also passed conformance.
+var operatorQueueStates = []struct {
+	value string // "" is the unfiltered queue
+	label string
+	count func(operator.OperatorStatusCounts) int
+	match func(operator.OperatorSummary) bool
+}{
+	{"", "All",
+		func(c operator.OperatorStatusCounts) int { return c.Total },
+		func(operator.OperatorSummary) bool { return true }},
+	{"pending", "Pending",
+		func(c operator.OperatorStatusCounts) int { return c.Pending },
+		func(s operator.OperatorSummary) bool {
+			return s.Status != "revoked" && s.OnboardingState == "pending_verification"
+		}},
+	{"verified", "Verified",
+		func(c operator.OperatorStatusCounts) int { return c.Verified },
+		func(s operator.OperatorSummary) bool {
+			return s.Status != "revoked" && s.OnboardingState == "verified"
+		}},
+	{"ready", "Verified and passed",
+		func(c operator.OperatorStatusCounts) int { return c.VerifiedPassed },
+		func(s operator.OperatorSummary) bool { return s.ReadyToActivate }},
+	{"active", "Active",
+		func(c operator.OperatorStatusCounts) int { return c.Active },
+		func(s operator.OperatorSummary) bool {
+			return s.Status != "revoked" && s.OnboardingState == "active"
+		}},
+	{"revoked", "Revoked",
+		func(c operator.OperatorStatusCounts) int { return c.Revoked },
+		func(s operator.OperatorSummary) bool { return s.Status == "revoked" }},
+}
+
 // handleAdminOperatorsPage renders the operator queue (gov_operators.html) from
-// the ListOperators read model. Pure read; the disconnect/revoke affordances in
-// the template POST to the existing action routes.
+// the ListOperators read model. ?state= narrows the table to one review state;
+// an unknown value is a 400. Pure read; the disconnect/revoke affordances in the
+// template POST to the existing action routes.
 func (g *GovernanceServer) handleAdminOperatorsPage(w http.ResponseWriter, r *http.Request) {
 	if g.consoleRepo == nil {
 		http.Error(w, "template not found", http.StatusInternalServerError)
+		return
+	}
+	state := r.URL.Query().Get("state")
+	var inState func(operator.OperatorSummary) bool
+	for _, s := range operatorQueueStates {
+		if s.value == state {
+			inState = s.match
+		}
+	}
+	if inState == nil {
+		http.Error(w, "unknown operator state", http.StatusBadRequest)
 		return
 	}
 	summaries, counts, err := g.consoleRepo.ListOperators(r.Context())
@@ -195,7 +254,19 @@ func (g *GovernanceServer) handleAdminOperatorsPage(w http.ResponseWriter, r *ht
 		ReadyCount:   counts.VerifiedPassed,
 		RevokedCount: counts.Revoked,
 	}
+	for _, s := range operatorQueueStates {
+		url := "/admin/operators"
+		if s.value != "" {
+			url += "?state=" + s.value
+		}
+		data.Filters = append(data.Filters, adminOperatorFilter{
+			Label: s.label, URL: url, Count: s.count(counts), Selected: s.value == state,
+		})
+	}
 	for _, s := range summaries {
+		if !inState(s) {
+			continue
+		}
 		data.Operators = append(data.Operators, adminOperatorRow{
 			OperatorID:        s.ID,
 			Name:              s.Name,

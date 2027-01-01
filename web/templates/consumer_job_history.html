@@ -24,6 +24,11 @@
         {{range .Workloads}}<option value="{{.Value}}"{{if eq $.Workload .Value}} selected{{end}}>{{.Label}}</option>{{end}}
       </select>
     </div>
+    <div class="form-group">
+      <label for="history-job-id">Job ID</label>
+      <input id="history-job-id" type="text" name="job_id" value="{{.JobID}}" autocomplete="off" spellcheck="false"{{if .JobIDInvalid}} aria-invalid="true" aria-describedby="history-job-id-error"{{end}}>
+      {{if .JobIDInvalid}}<p id="history-job-id-error" role="alert" style="color:var(--danger);font-size:0.8rem;">This is not a full job ID. Copy the whole ID from your job and try again.</p>{{end}}
+    </div>
     <button type="submit" class="btn btn-outline">Filter jobs</button>
     <a href="/consumer/jobs" class="btn btn-outline">Clear filters</a>
   </form>
@@ -42,7 +47,7 @@
           <td><a href="/consumer/job/{{.JobID}}" aria-label="View job {{.JobID}}">View job</a></td>
         </tr>
         {{else}}
-        <tr><td colspan="5">No jobs match these filters. <a href="/consumer/marketplace">Browse capacity</a> or clear your filters.</td></tr>
+        <tr><td colspan="5">{{if .JobIDInvalid}}Correct the job ID to search your history.{{else}}No jobs match these filters. <a href="/consumer/marketplace">Browse capacity</a> or clear your filters.{{end}}</td></tr>
         {{end}}
       </tbody>
     </table>

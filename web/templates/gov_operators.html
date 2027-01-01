@@ -36,7 +36,12 @@
     </div>
   </div>
 
-  <div class="section-label">All operators</div>
+  <div class="section-label">Operators by state</div>
+  <nav aria-label="Filter operators by state" style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:1rem;">
+    {{range .Filters}}
+    <a href="{{.URL}}" class="btn btn-sm {{if .Selected}}btn-primary{{else}}btn-outline{{end}}"{{if .Selected}} aria-current="page"{{end}}>{{.Label}} ({{.Count}})</a>
+    {{end}}
+  </nav>
   <div class="table-wrap">
     <table>
       <thead>
@@ -82,7 +87,7 @@
         </tr>
         {{end}}
         {{else}}
-        <tr><td colspan="6" style="color:var(--muted);text-align:center;padding:2rem 0.9rem;">No operators enrolled yet.</td></tr>
+        <tr><td colspan="6" style="color:var(--muted);text-align:center;padding:2rem 0.9rem;">{{if .TotalCount}}No operators in this state.{{else}}No operators enrolled yet.{{end}}</td></tr>
         {{end}}
       </tbody>
     </table>

@@ -278,7 +278,8 @@ func (a *HeartbeatAgent) PollJobs(ctx context.Context) ([]JobAssignment, error) 
 }
 
 // StartHeartbeatLoop registers the node on startup, then on every interval:
-//   - detects current hardware and re-registers if anything has changed
+//   - detects current hardware and re-registers if anything has changed,
+//     retrying on later intervals until the control plane accepts it
 //   - sends a heartbeat regardless
 //
 // Transient errors (network, API) are swallowed so the loop keeps running.
@@ -291,6 +292,11 @@ func StartHeartbeatLoop(ctx context.Context, agent *HeartbeatAgent, interval tim
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	// agent.hw holds the latest local sample, which heartbeats use even before
+	// the control plane has accepted it. Track acceptance separately, because an
+	// unchanged sample says nothing about whether the last registration worked.
+	registrationPending := false
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -298,8 +304,15 @@ func StartHeartbeatLoop(ctx context.Context, agent *HeartbeatAgent, interval tim
 		case <-ticker.C:
 			if fresh, err := Detect(ctx); err == nil && HasChanged(agent.hw, fresh) {
 				agent.hw = fresh
-				// Re-register on hardware change; swallow error so heartbeat continues.
-				_ = agent.Register(ctx)
+				registrationPending = true
+			}
+			if registrationPending {
+				// A failure must not stop the heartbeat; the next tick retries.
+				if err := agent.Register(ctx); err != nil {
+					log.Printf("heartbeat loop: register changed hardware: %v", err)
+				} else {
+					registrationPending = false
+				}
 			}
 			// Heartbeat errors are swallowed — a missed beat is not fatal.
 			_ = agent.Heartbeat(ctx)

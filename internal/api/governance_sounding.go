@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/sounding"
@@ -126,10 +128,13 @@ type svgDot struct{ X, Y float64 }
 // svgLegend is one legend swatch.
 type svgLegend struct{ Hue, Label string }
 
-// svgSeries is one polyline series with its dots.
+// svgSeries is one line series with its dots. Segments holds one polyline
+// "points" list per unbroken run of samples; a missing sample ends a run, so
+// the chart never draws across a gap.
 type svgSeries struct {
-	Hue, Label, Points string
-	Dots               []svgDot
+	Hue, Label string
+	Segments   []string
+	Dots       []svgDot
 }
 
 type barChartVM struct {
@@ -199,7 +204,7 @@ func floatGrid(maxVal float64) []svgGrid {
 
 // buildBarChart lays out one bar per (label, value) pair with a single hue. Used
 // for the rung distribution and the congestus (jobs-against-ceiling) series.
-func buildBarChart(labels []string, values []int, hue, hueLabel string) barChartVM {
+func buildBarChart(labels []string, values []int, hue, hueLabel string, zeroIsData bool) barChartVM {
 	vm := barChartVM{W: soundChartW, H: soundChartH, BaseY: round2(soundBaseY()), AxisX: soundPadL, SingleHue: hue, HueLabel: hueLabel}
 	maxVal := 0
 	for _, v := range values {
@@ -207,16 +212,21 @@ func buildBarChart(labels []string, values []int, hue, hueLabel string) barChart
 			maxVal = v
 		}
 	}
-	if len(values) == 0 || maxVal == 0 {
+	if len(values) == 0 || (maxVal == 0 && !zeroIsData) {
 		vm.Empty = true
 		return vm
 	}
-	vm.Grid = intGrid(maxVal)
+	base := soundBaseY()
+	var scale float64
+	if maxVal == 0 {
+		vm.Grid = []svgGrid{{Y: base, Label: "0"}}
+	} else {
+		vm.Grid = intGrid(maxVal)
+		scale = soundPlotH() / float64(maxVal)
+	}
 	n := len(values)
 	slot := soundPlotW() / float64(n)
 	barW := slot * 0.62
-	scale := soundPlotH() / float64(maxVal)
-	base := soundBaseY()
 	for i, v := range values {
 		x := soundPadL + slot*float64(i) + (slot-barW)/2
 		h := float64(v) * scale
@@ -294,21 +304,28 @@ func buildLineChart(xLabels []string, series [][]*float64, legend []svgLegend) l
 	base := soundBaseY()
 	xAt := func(i int) float64 { return soundPadL + slot*float64(i) + slot/2 }
 	for s, vals := range series {
-		var pts string
+		var segments []string
+		var run []string
 		var dots []svgDot
+		// A run needs two points to draw a line; a lone sample shows as its dot.
+		endRun := func() {
+			if len(run) > 1 {
+				segments = append(segments, strings.Join(run, " "))
+			}
+			run = nil
+		}
 		for i, v := range vals {
 			if v == nil {
+				endRun()
 				continue
 			}
 			x := round2(xAt(i))
 			y := round2(base - *v*scale)
-			if pts != "" {
-				pts += " "
-			}
-			pts += fmt.Sprintf("%g,%g", x, y)
+			run = append(run, fmt.Sprintf("%g,%g", x, y))
 			dots = append(dots, svgDot{X: x, Y: y})
 		}
-		vm.Series = append(vm.Series, svgSeries{Hue: legend[s].Hue, Label: legend[s].Label, Points: pts, Dots: dots})
+		endRun()
+		vm.Series = append(vm.Series, svgSeries{Hue: legend[s].Hue, Label: legend[s].Label, Segments: segments, Dots: dots})
 	}
 	for i, lab := range xLabels {
 		vm.XLabels = append(vm.XLabels, svgText{X: round2(xAt(i)), Y: base + 14, S: lab})
@@ -421,6 +438,11 @@ func (g *GovernanceServer) handleAdminSoundingPage(w http.ResponseWriter, r *htt
 		return
 	}
 
+	if selectedOp != "" && !slices.Contains(ops, selectedOp) {
+		http.Error(w, "unknown operator", http.StatusNotFound)
+		return
+	}
+
 	data := soundingPageData{WindowLabel: soundingWindowLabel}
 
 	// Operator dropdown: "all operators" first, then each operator.
@@ -486,7 +508,7 @@ func (g *GovernanceServer) handleAdminSoundingPage(w http.ResponseWriter, r *htt
 	distLabels = append(distLabels, "unplaced")
 	distValues = append(distValues, distByRung[""])
 	data.DistRows = append(data.DistRows, distRow{Rung: "unplaced", Count: distByRung[""]})
-	data.Dist = buildBarChart(distLabels, distValues, "#00b4d8", "Jobs")
+	data.Dist = buildBarChart(distLabels, distValues, "#00b4d8", "Jobs", false)
 
 	// Time axis shared by charts 2-4.
 	buckets := soundingDayBuckets(soundingBucketCount)
@@ -505,13 +527,15 @@ func (g *GovernanceServer) handleAdminSoundingPage(w http.ResponseWriter, r *htt
 	}
 	congAgainst := make([]int, len(buckets))
 	congTotal := make([]int, len(buckets))
+	hasJobsInChart := false
 	for _, c := range cong {
 		if i, ok := idxOf[bucketKey(c.Bucket)]; ok {
 			congAgainst[i] = c.AgainstCeiling
 			congTotal[i] = c.Total
+			hasJobsInChart = hasJobsInChart || c.Total > 0
 		}
 	}
-	data.Congestus = buildBarChart(xLabels, congAgainst, "#00b4d8", "Against ceiling")
+	data.Congestus = buildBarChart(xLabels, congAgainst, "#00b4d8", "Against ceiling", hasJobsInChart)
 	for i, b := range buckets {
 		data.CongestusRows = append(data.CongestusRows, congestusRow{
 			Bucket: b.Format("01/02"), Total: congTotal[i], AgainstCeiling: congAgainst[i],
