@@ -1,12 +1,12 @@
 package api
 
 import (
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
 	"github.com/google/uuid"
 
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/store"
@@ -17,8 +17,8 @@ import (
 // country, an email) is rejected, so no person can be attached this way.
 type operatorNodeRequest struct {
 	NodeID    string `json:"node_id"`    // a UUID chosen by the operator
-	PublicKey string `json:"public_key"` // standard base64 of the node's 32-byte ed25519 key
-	Algo      string `json:"algo"`       // optional; only "ed25519" in v0
+	PublicKey string `json:"public_key"` // standard base64 of the node's public key
+	Algo      string `json:"algo"`       // defaults to Ed25519
 }
 
 // handleRegisterOperatorNode lets a verified operator register one of its
@@ -50,17 +50,20 @@ func handleRegisterOperatorNode(db *store.DB) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "node_id must be a lowercase canonical UUID")
 			return
 		}
-		if req.Algo != "" && req.Algo != "ed25519" {
-			writeError(w, http.StatusBadRequest, "unsupported algo (v0 permits exactly ed25519)")
+		if req.Algo == "" {
+			req.Algo = signature.Ed25519
+		}
+		if signature.PublicKeySize(req.Algo) == 0 {
+			writeError(w, http.StatusBadRequest, "unsupported protocol key algorithm")
 			return
 		}
 		key, err := base64.StdEncoding.DecodeString(req.PublicKey)
-		if err != nil || len(key) != ed25519.PublicKeySize {
-			writeError(w, http.StatusBadRequest, "public_key must be standard base64 of a 32-byte ed25519 public key")
+		if err != nil || !signature.ValidPublicKey(req.Algo, key) {
+			writeError(w, http.StatusBadRequest, "public_key must be standard base64 of a valid key for the specified algorithm")
 			return
 		}
 
-		created, err := store.RegisterOperatorNode(r.Context(), db, op.OperatorID, req.NodeID, ed25519.PublicKey(key))
+		created, err := store.RegisterOperatorNodeWithKey(r.Context(), db, op.OperatorID, req.NodeID, req.Algo, key)
 		switch {
 		case errors.Is(err, store.ErrNodeOwnedElsewhere):
 			writeError(w, http.StatusConflict, "node_id is already registered by someone else")

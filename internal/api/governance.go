@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -11,9 +12,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/NTARI-RAND/sohocloud-protocol/fees"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/notify"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/operator"
+
+	"github.com/NTARI-RAND/sohocloud-protocol/canon"
+	"github.com/NTARI-RAND/sohocloud-protocol/fees"
+	"github.com/NTARI-RAND/sohocloud-protocol/signature"
 )
 
 // This file implements the LOCAL-ONLY :8090 GOVERNANCE backend (step 4). It is
@@ -55,11 +59,12 @@ type governanceRepo interface {
 // constructed only by the orchestrator/admin binary, which loads the key from a
 // secret — never by any public-facing wiring.
 type GovernanceServer struct {
-	repo          governanceRepo
-	notifier      notify.Notifier
-	coordKey      ed25519.PrivateKey // coordinator signing key; NEVER logged, NEVER on a public handler
-	coordinatorID string             // this coordinator's id, bound into every FeeDeclaration
-	srv           *http.Server
+	repo            governanceRepo
+	notifier        notify.Notifier
+	coordMLDSA65Key *mldsa.PrivateKey
+	coordKey        ed25519.PrivateKey // coordinator signing key; NEVER logged, NEVER on a public handler
+	coordinatorID   string             // this coordinator's id, bound into every FeeDeclaration
+	srv             *http.Server
 
 	// Console (Stage-4 step 3) GET-page fields, populated by ConfigureConsole
 	// (governance_console.go). Zero-valued on a POST-only server: the GET routes
@@ -83,9 +88,10 @@ type GovernanceServer struct {
 // rejects a non-loopback bind so the surface cannot be published by
 // misconfiguration.
 type GovernanceConfig struct {
-	Addr           string             // loopback only, e.g. "127.0.0.1:8090"
-	CoordinatorID  string             // e.g. "soholink"
-	CoordinatorKey ed25519.PrivateKey // coordinator signing key (64 bytes)
+	Addr                  string // loopback only, e.g. "127.0.0.1:8090"
+	CoordinatorID         string // e.g. "soholink"
+	CoordinatorMLDSA65Key *mldsa.PrivateKey
+	CoordinatorKey        ed25519.PrivateKey // coordinator signing key (64 bytes)
 }
 
 // Errors from GovernanceServer construction.
@@ -95,7 +101,7 @@ var (
 	ErrGovernanceNotLoopback = errors.New("api: governance address must be a loopback address (127.0.0.1 / ::1)")
 	// ErrGovernanceBadKey is returned when the coordinator signing key is absent
 	// or the wrong length for Ed25519.
-	ErrGovernanceBadKey = errors.New("api: coordinator signing key is missing or not a valid ed25519 private key")
+	ErrGovernanceBadKey = errors.New("api: coordinator signing key is missing or invalid for the configured algorithm")
 )
 
 // NewGovernanceServer constructs the :8090 governance backend. It verifies the
@@ -106,27 +112,31 @@ func NewGovernanceServer(repo governanceRepo, notifier notify.Notifier, cfg Gove
 	if !isLoopbackAddr(cfg.Addr) {
 		return nil, ErrGovernanceNotLoopback
 	}
-	if len(cfg.CoordinatorKey) != ed25519.PrivateKeySize {
-		return nil, ErrGovernanceBadKey
-	}
-	// Sign-then-verify self-test on a constant probe (house rule: any asymmetric
-	// key loader proves the public half matches the seed before use). Catches a
-	// 64-byte-but-mismatched key that would otherwise silently produce
-	// unverifiable fee declarations.
-	pub, ok := cfg.CoordinatorKey.Public().(ed25519.PublicKey)
-	if !ok {
-		return nil, ErrGovernanceBadKey
-	}
 	probe := []byte("soholink-coordinator-key-self-test-v1")
-	if !ed25519.Verify(pub, probe, ed25519.Sign(cfg.CoordinatorKey, probe)) {
-		return nil, ErrGovernanceBadKey
+	if cfg.CoordinatorMLDSA65Key != nil {
+		if len(cfg.CoordinatorKey) != 0 {
+			return nil, ErrGovernanceBadKey
+		}
+		sig, err := signature.SignMLDSA65(cfg.CoordinatorMLDSA65Key, probe)
+		if err != nil || !signature.Verify(signature.MLDSA65, cfg.CoordinatorMLDSA65Key.PublicKey().Bytes(), probe, sig) {
+			return nil, ErrGovernanceBadKey
+		}
+	} else {
+		if len(cfg.CoordinatorKey) != ed25519.PrivateKeySize {
+			return nil, ErrGovernanceBadKey
+		}
+		pub, ok := cfg.CoordinatorKey.Public().(ed25519.PublicKey)
+		if !ok || !ed25519.Verify(pub, probe, ed25519.Sign(cfg.CoordinatorKey, probe)) {
+			return nil, ErrGovernanceBadKey
+		}
 	}
 
 	g := &GovernanceServer{
-		repo:          repo,
-		notifier:      notifier,
-		coordKey:      cfg.CoordinatorKey,
-		coordinatorID: cfg.CoordinatorID,
+		repo:            repo,
+		notifier:        notifier,
+		coordKey:        cfg.CoordinatorKey,
+		coordMLDSA65Key: cfg.CoordinatorMLDSA65Key,
+		coordinatorID:   cfg.CoordinatorID,
 	}
 
 	mux := http.NewServeMux()
@@ -249,7 +259,18 @@ func (g *GovernanceServer) handlePublishFees(w http.ResponseWriter, r *http.Requ
 	}
 	// Sign with the coordinator key (loaded from env at construction). This is the
 	// ONLY place the key is used, and this handler is only reachable on loopback.
-	decl.Sign(g.coordKey)
+	if g.coordMLDSA65Key != nil {
+		if !canon.ValidTime(effectiveAt) || effectiveAt.Nanosecond()%1000 != 0 {
+			writeError(w, http.StatusBadRequest, "effective_at must fit the signed timestamp range and database microsecond precision")
+			return
+		}
+		if err := decl.SignMLDSA65(g.coordMLDSA65Key); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not sign fee declaration")
+			return
+		}
+	} else {
+		decl.Sign(g.coordKey)
+	}
 
 	err = g.repo.PublishFeeDeclaration(r.Context(), decl)
 	switch {

@@ -63,14 +63,8 @@ type multiVerifier struct {
 	keys map[string]map[int]operator.KeyRecord
 }
 
-func (v multiVerifier) GetActiveKeyMap(_ context.Context, id string) (map[int]operator.KeyRecord, error) {
-	return v.keys[id], nil
-}
-func (multiVerifier) CheckAndAdvance(context.Context, string, string, uint64, []byte, string, time.Time) error {
-	return nil
-}
-func (multiVerifier) RecordUsageAndExpire(context.Context, string, int, int) (bool, error) {
-	return false, nil
+func (v multiVerifier) AuthenticateTransmission(_ context.Context, _ string, tx operator.OperatorTransmission, _ time.Time) (bool, error) {
+	return false, tx.Verify(v.keys[tx.OperatorID])
 }
 
 func writeOpJobAllowlist(t *testing.T) string {

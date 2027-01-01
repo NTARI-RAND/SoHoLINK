@@ -30,6 +30,8 @@ import (
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/operator"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/sounding"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/store"
+
+	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/identity"
 )
 
 func mustEnv(key string) string {
@@ -87,7 +89,16 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
 	dbURL := mustEnv("DATABASE_URL")
-	coordKey := mustEd25519Key("COORDINATOR_SIGNING_KEY")
+	pqKey, err := identity.CoordinatorMLDSA65Key()
+	if err != nil {
+		log.Fatal(err)
+	}
+	var coordKey ed25519.PrivateKey
+	if pqKey == nil {
+		coordKey = mustEd25519Key("COORDINATOR_SIGNING_KEY")
+	} else if os.Getenv("COORDINATOR_SIGNING_KEY") != "" {
+		log.Fatal("configure exactly one coordinator signing key")
+	}
 	templatesDir := mustEnv("GOVERNANCE_TEMPLATES_DIR")
 
 	// The bind address MUST be loopback; NewGovernanceServer rejects anything
@@ -115,9 +126,10 @@ func main() {
 	notifier := buildNotifier()
 
 	gov, err := api.NewGovernanceServer(repo, notifier, api.GovernanceConfig{
-		Addr:           addr,
-		CoordinatorID:  coordinatorID,
-		CoordinatorKey: coordKey,
+		Addr:                  addr,
+		CoordinatorID:         coordinatorID,
+		CoordinatorKey:        coordKey,
+		CoordinatorMLDSA65Key: pqKey,
 	})
 	if err != nil {
 		slog.Error("governance server init failed", "error", err)

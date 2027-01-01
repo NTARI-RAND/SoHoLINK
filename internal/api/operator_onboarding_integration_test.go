@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	protoop "github.com/NTARI-RAND/sohocloud-protocol/operator"
 	"github.com/NetworkTheoryAppliedResearchInstitute/soholink/internal/api"
@@ -96,6 +98,14 @@ func (o *testOperator) pubsB64() []string {
 // auto-activate. Then confirms GetActiveKeyMap returns the 7 keys (the operator
 // can now authenticate).
 func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
+	for _, algorithm := range []string{"ed25519", "ml-dsa-65"} {
+		t.Run(algorithm, func(t *testing.T) {
+			testOnboardingEndToEnd(t, algorithm)
+		})
+	}
+}
+
+func testOnboardingEndToEnd(t *testing.T, algorithm string) {
 	db := connectTestDB(t)
 	repo := operator.NewRepository(db.Pool)
 	log := notify.NewLogNotifier()
@@ -108,6 +118,17 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 	ctx := context.Background()
 	op := newTestOperator(t, "cloudy")
 	session := "sess-abc-123"
+	var pqKeys []*mldsa.PrivateKey
+	if algorithm == "ml-dsa-65" {
+		for i := range op.pubs {
+			key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+			if err != nil {
+				t.Fatal(err)
+			}
+			pqKeys = append(pqKeys, key)
+			op.pubs[i] = key.PublicKey().Bytes()
+		}
+	}
 
 	// T1: apply.
 	do(t, ts, "POST", "/operators/apply", map[string]any{
@@ -116,7 +137,7 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 
 	// T1b: register 7 keys.
 	do(t, ts, "POST", "/operators/"+op.id+"/keys", map[string]any{
-		"algo": "ed25519", "public_keys": op.pubsB64(),
+		"algo": algorithm, "public_keys": op.pubsB64(),
 	}, http.StatusOK)
 
 	// T2: email 2FA start -> code delivered via LogNotifier to the REGISTERED
@@ -160,7 +181,13 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 	crA := protoop.ConformanceResponse{
 		OperatorID: op.id, Challenge: canonA, Algo: chA.Algo,
 	}
-	crA.Sign(op.privs[chA.Idx0], op.privs[chA.Idx1], chA.Idx0, chA.Idx1)
+	if pqKeys != nil {
+		if err := crA.SignMLDSA65(pqKeys[chA.Idx0], pqKeys[chA.Idx1], chA.Idx0, chA.Idx1); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		crA.Sign(op.privs[chA.Idx0], op.privs[chA.Idx1], chA.Idx0, chA.Idx1)
+	}
 	respA := operator.ResponseA{
 		ChallengeID: chA.ChallengeID, CanonicalBytes: canonA,
 		Idx0: chA.Idx0, Idx1: chA.Idx1, Sig0: crA.Sig0, Sig1: crA.Sig1,
@@ -172,7 +199,13 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 		OperatorID: op.id, TsUnixNano: chB.TsUnixNano, Nonce: chB.Nonce,
 		Seq: chB.Seq, Algo: chB.Algo,
 	}
-	txB.Sign(op.privs[2], op.privs[5], 2, 5)
+	if pqKeys != nil {
+		if err := txB.SignMLDSA65(pqKeys[2], pqKeys[5], 2, 5); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		txB.Sign(op.privs[2], op.privs[5], 2, 5)
+	}
 	respB := operator.ResponseB{
 		ChallengeID: chB.ChallengeID, Idx0: 2, Idx1: 5, Sig0: txB.Sig0, Sig1: txB.Sig1,
 	}
@@ -208,6 +241,46 @@ func TestOnboarding_EndToEnd_HappyPath(t *testing.T) {
 	if len(km) != operator.KeyIndexCount {
 		t.Fatalf("active key map has %d keys, want %d", len(km), operator.KeyIndexCount)
 	}
+	for index, key := range km {
+		if key.Algo != algorithm || !bytes.Equal(key.PublicKey, op.pubs[index]) {
+			t.Fatalf("wrong key at index %d for %s", index, algorithm)
+		}
+	}
+	// Run the actual HTTP middleware and persistent nonce checks after activation.
+	protected := httptest.NewServer(api.OperatorAuth(repo, "soholink", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	defer protected.Close()
+	tx := protoop.OperatorTransmission{
+		OperatorID: op.id, TsUnixNano: time.Now().UnixNano(),
+		Nonce: make([]byte, protoop.MinNonceLen), Seq: 1,
+	}
+	if _, err := rand.Read(tx.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	if pqKeys != nil {
+		if err := tx.SignMLDSA65(pqKeys[0], pqKeys[1], 0, 1); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		tx.Sign(op.privs[0], op.privs[1], 0, 1)
+	}
+	for _, want := range []int{http.StatusNoContent, http.StatusUnauthorized} {
+		req, err := http.NewRequest(http.MethodGet, protected.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api.EncodeOperatorHeaders(req.Header, tx)
+		resp, err := protected.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("protected request status = %d, want %d", resp.StatusCode, want)
+		}
+	}
+
 }
 
 // TestOnboarding_SuiteA_WrongBytesFails confirms Suite A grading rejects an
@@ -380,4 +453,183 @@ func extractCode(t *testing.T, body string) string {
 		t.Fatalf("extracted code %q not 6 digits", code)
 	}
 	return code
+}
+
+func TestOnboardingRegistersMLDSA65Keyset(t *testing.T) {
+	db := connectTestDB(t)
+	repo := operator.NewRepository(db.Pool)
+	server := api.NewOnboardingServer(repo, notify.NewLogNotifier(), nil)
+	mux := http.NewServeMux()
+	server.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	do(t, ts, "POST", "/operators/apply", map[string]any{
+		"slug": "pq-platform", "name": "PQ Platform", "email": "pq@example.test",
+	}, http.StatusCreated)
+	keys := make([]string, operator.KeyIndexCount)
+	for i := range keys {
+		key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = base64.StdEncoding.EncodeToString(key.PublicKey().Bytes())
+	}
+	do(t, ts, "POST", "/operators/pq-platform/keys", map[string]any{
+		"algo": "ml-dsa-65", "public_keys": keys,
+	}, http.StatusOK)
+	var count int
+	if err := db.Pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM operator_keys WHERE operator_id = 'pq-platform' AND algo = 'ml-dsa-65' AND octet_length(public_key) = 1952").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != operator.KeyIndexCount {
+		t.Fatalf("stored %d ML-DSA-65 keys, want %d", count, operator.KeyIndexCount)
+	}
+}
+
+func TestActiveOperatorUpgradeRequiresFreshConformance(t *testing.T) {
+	db := connectTestDB(t)
+	ctx := context.Background()
+	repo := operator.NewRepository(db.Pool)
+	server := api.NewOnboardingServer(repo, notify.NewLogNotifier(), nil)
+	if err := server.ConfigureConsole(repo, "../../web/templates", "soholink"); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	server.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	old := newTestOperator(t, "active-upgrade")
+	if err := repo.CreateOperator(ctx, old.id, "Existing operator", "upgrade@example.test", ""); err != nil {
+		t.Fatal(err)
+	}
+	thresholds := []int{100, 100, 100, 100, 100, 100, 100}
+	if err := repo.AddKeys(ctx, old.id, old.pubs, "ed25519", thresholds); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, "UPDATE operators SET email_verified = true, onboarding_state = 'active' WHERE id = $1", old.id); err != nil {
+		t.Fatal(err)
+	}
+
+	var nextKeys []*mldsa.PrivateKey
+	var nextPubs [][]byte
+	for range old.pubs {
+		key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextKeys = append(nextKeys, key)
+		nextPubs = append(nextPubs, key.PublicKey().Bytes())
+	}
+
+	assertActiveSuite := func(want string) {
+		t.Helper()
+		keys, err := repo.GetActiveKeyMap(ctx, old.id)
+		if err != nil || len(keys) != 7 {
+			t.Fatalf("active keys: got %d, err = %v", len(keys), err)
+		}
+		for index, key := range keys {
+			if key.Algo != want || (want == "ml-dsa-65" && !bytes.Equal(key.PublicKey, nextPubs[index])) {
+				t.Fatalf("unexpected active key[%d] with algorithm %q, want %q", index, key.Algo, want)
+			}
+		}
+	}
+	stage := func(seq uint64, expectedStatus int) (result struct {
+		RunID string                `json:"run_id"`
+		A     []operator.ChallengeA `json:"challenges_a"`
+		B     []operator.ChallengeB `json:"challenges_b"`
+	}) {
+		t.Helper()
+		nonce := make([]byte, 16)
+		if _, err := rand.Read(nonce); err != nil {
+			t.Fatal(err)
+		}
+		request := protoop.OperatorTransmission{OperatorID: old.id, TsUnixNano: time.Now().UnixNano(), Nonce: nonce, Seq: seq, Algo: "ed25519", Idx0: 0, Idx1: 1}
+		payload := request.KeysetUpgradeBytes("soholink", nextPubs)
+		request.Sig0 = ed25519.Sign(old.privs[0], payload)
+		request.Sig1 = ed25519.Sign(old.privs[1], payload)
+		path := "/operators/" + old.id + "/keyset-upgrade"
+		body := map[string]any{"authorization": request, "public_keys": nextPubs}
+		doInto(t, ts, "POST", path, body, expectedStatus, &result)
+		if expectedStatus == http.StatusCreated {
+			do(t, ts, "POST", path, body, http.StatusConflict)
+		}
+		return
+	}
+
+	run := stage(1, http.StatusCreated)
+	competing := stage(2, http.StatusCreated)
+	protected := httptest.NewServer(api.OperatorAuth(repo, "soholink", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	defer protected.Close()
+	live := func(seq uint64, pq bool, want int) {
+		t.Helper()
+		nonce := make([]byte, 16)
+		if _, err := rand.Read(nonce); err != nil {
+			t.Fatal(err)
+		}
+		message := protoop.OperatorTransmission{OperatorID: old.id, Seq: seq, Nonce: nonce, TsUnixNano: time.Now().UnixNano()}
+		if pq {
+			if err := message.SignMLDSA65(nextKeys[0], nextKeys[1], 0, 1); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			message.Sign(old.privs[0], old.privs[1], 0, 1)
+		}
+		req, err := http.NewRequest(http.MethodGet, protected.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api.EncodeOperatorHeaders(req.Header, message)
+		resp, err := protected.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("live auth: pq=%v seq=%d got %d, want %d", pq, seq, resp.StatusCode, want)
+		}
+	}
+	assertActiveSuite("ed25519")
+	endpoint := "/operators/" + old.id + "/conformance/" + run.RunID + "/submit"
+	do(t, ts, "POST", endpoint, map[string]any{}, http.StatusOK)
+	assertActiveSuite("ed25519")
+
+	live(3, true, http.StatusUnauthorized)
+	live(3, false, http.StatusNoContent)
+
+	submit := func(runID string, a operator.ChallengeA, b operator.ChallengeB, wantStatus int) {
+		t.Helper()
+		endpoint := "/operators/" + old.id + "/conformance/" + runID + "/submit"
+		canon := protoop.OperatorTransmission{OperatorID: old.id, TsUnixNano: a.TsUnixNano, Nonce: a.Nonce, Seq: a.Seq, Algo: a.Algo, Idx0: a.Idx0, Idx1: a.Idx1}.CanonicalBytes()
+		response := protoop.ConformanceResponse{OperatorID: old.id, Challenge: canon}
+		if err := response.SignMLDSA65(nextKeys[a.Idx0], nextKeys[a.Idx1], a.Idx0, a.Idx1); err != nil {
+			t.Fatal(err)
+		}
+		tx := protoop.OperatorTransmission{OperatorID: old.id, TsUnixNano: b.TsUnixNano, Nonce: b.Nonce, Seq: b.Seq}
+		if err := tx.SignMLDSA65(nextKeys[2], nextKeys[5], 2, 5); err != nil {
+			t.Fatal(err)
+		}
+		var verdict struct {
+			Passed bool `json:"passed"`
+		}
+		doInto(t, ts, "POST", endpoint, map[string]any{
+			"suite_a": []operator.ResponseA{{ChallengeID: a.ChallengeID, CanonicalBytes: canon, Idx0: a.Idx0, Idx1: a.Idx1, Sig0: response.Sig0, Sig1: response.Sig1}},
+			"suite_b": []operator.ResponseB{{ChallengeID: b.ChallengeID, Idx0: 2, Idx1: 5, Sig0: tx.Sig0, Sig1: tx.Sig1}},
+		}, wantStatus, &verdict)
+		if wantStatus == http.StatusOK && !verdict.Passed {
+			t.Fatal("replacement keyset did not pass fresh conformance")
+		}
+	}
+
+	submit(run.RunID, run.A[0], run.B[0], http.StatusOK)
+	assertActiveSuite("ml-dsa-65")
+	live(4, false, http.StatusUnauthorized)
+	live(4, true, http.StatusNoContent)
+	live(4, true, http.StatusUnauthorized)
+	submit(competing.RunID, competing.A[0], competing.B[0], http.StatusConflict)
+	assertActiveSuite("ml-dsa-65")
+	stage(5, http.StatusConflict)
 }
