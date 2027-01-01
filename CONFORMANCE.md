@@ -41,6 +41,39 @@ SoHoLINK is the **coordinator** of a JFA **substrate**: node-side orchestration 
 
 Consumes `sohocloud-protocol` at a published version tag — the dependency leaf both this coordinator and the front ends share. Depends on no front end and no member-economy code; the member economy lives above this layer and must not migrate down into it.
 
+## Protocol v0.4.0 migration
+
+SoHoLINK pins the published sohocloud-protocol **v0.4.0** tag. The reference client now requires exactly
+one JSON response document. `TestReferenceClientFeeFraming` checks the real
+`NewHandler` fee route with a signed declaration: normal JSON whitespace keeps
+the signature valid; a second response value fails. The handler, authentication,
+fee terms, and fee signatures are unchanged. The full dependency upgrade
+does not preserve v0.1.0 listing or assignment signatures. No success-body budget is
+imposed on other deployments by this dependency migration.
+
+Checksums come from the published module. Build, unit and database integration
+checks run without a Go workspace or `replace`. The `.golangci.yml` now uses the golangci-lint v2 schema, with
+`gofmt` configured as a formatter and the supported static-analysis checks
+retained. Whole-program reachability requires the separate Go `deadcode` tool;
+`unused` is not a replacement for that analysis. Existing repository lint
+findings still require review; a valid configuration is not a clean-lint claim.
+
+### Mixed-version release gate
+
+Before this migration, SoHoLINK and Cloudy pinned **v0.1.0**. Intervening protocol
+releases added GPUs, committed storage, and storage opt-in to listing canonical
+bytes and GPU requirements to assignment canonical bytes under their existing
+`v0` domains. Even empty new fields change signatures. Old/new peers cannot be
+assumed to exchange valid listings or assignments; signed-fee round trips alone
+do not prove upgrade safety.
+
+Before deployment, agree and test a coordinated agent, frontend/relay, and
+coordinator upgrade. Do not silently reinterpret stored signatures or adopt a
+migration policy in this dependency PR. The protocol migration fixture records
+valid v0.1.0 signatures that v0.4.0 rejects; current regression
+suites exercise peers using the same version. A mixed-version deployment remains
+blocked until its migration procedure is agreed and verified.
+
 ## Product-specific notes (last, per the ordering rule)
 
 Reference deployment at soholink.org; trust domain `spiffe://soholink.org`. Cloudy is the reference front end. Neither is privileged by the protocol.
